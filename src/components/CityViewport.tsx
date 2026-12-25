@@ -1,12 +1,25 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { ZONE_CAMERAS, ZoneId } from '@/data/cities/city1-brew-city';
 import { CityBuilder } from '@/engine/city/CityBuilder';
 import { PlayerController, PlayerHudSnapshot } from '@/engine/player/PlayerController';
 import { AISystem, StaffHudSnapshot } from '@/engine/ai/AISystem';
+import {
+  clearSave,
+  CURRENT_SAVE_VERSION,
+  DEFAULT_UPGRADES,
+  formatMoney,
+  getUpgradeCost,
+  loadSave,
+  UPGRADE_LIST,
+  UpgradeId,
+  UpgradeLevels,
+  writeSave,
+} from '@/engine/save/SaveManager';
 import VirtualJoystick from '@/components/VirtualJoystick';
+import UpgradeModal from '@/components/UpgradeModal';
 
 type CameraMode = 'play' | 'map';
 
@@ -18,6 +31,8 @@ export default function CityViewport() {
   const joystickRef = useRef({ x: 0, z: 0 });
   const modeRef = useRef<CameraMode>('play');
   const hrAutoOpenedRef = useRef(false);
+  const hqAutoOpenedRef = useRef(false);
+  const upgradesRef = useRef<UpgradeLevels>({ ...DEFAULT_UPGRADES });
 
   const camTargetRef = useRef(new THREE.Vector3(0, 0, 3.6));
   const desiredTargetRef = useRef(new THREE.Vector3(0, 0, 3.6));
@@ -27,10 +42,14 @@ export default function CityViewport() {
   const [mode, setMode] = useState<CameraMode>('play');
   const [activeZone, setActiveZone] = useState<ZoneId>(1);
   const [hrOpen, setHrOpen] = useState(false);
+  const [upgradesOpen, setUpgradesOpen] = useState(false);
+  const [upgrades, setUpgrades] = useState<UpgradeLevels>({ ...DEFAULT_UPGRADES });
+  const [lastSavedText, setLastSavedText] = useState('Not saved yet');
   const [hud, setHud] = useState<PlayerHudSnapshot>({
     cash: 50,
     stackCount: 0,
     maxStack: 6,
+    cashMultiplier: 1.0,
     hint: 'Move to the Tea Cart to brew fresh cups!',
   });
   const [staff, setStaff] = useState<StaffHudSnapshot>({
@@ -45,10 +64,39 @@ export default function CityViewport() {
   const [stats, setStats] = useState({ unlocked: 4, total: 35, percent: 11, passivePerSec: 0 });
   const [banner, setBanner] = useState('BREW EMPIRE — FROM TEA CART TO CITY KING');
 
-  const syncStats = () => {
+  const persistGame = useCallback(() => {
+    const city = cityRef.current;
+    const player = playerRef.current;
+    const ai = aiRef.current;
+    if (!city || !player || !ai) return;
+
+    const unlockedIds: string[] = [];
+    city.entities.forEach((ent) => {
+      if (ent.unlocked) unlockedIds.push(ent.id);
+    });
+
+    const aiSnap = ai.getSnapshot();
+    const ok = writeSave({
+      saveVersion: CURRENT_SAVE_VERSION,
+      savedAt: Date.now(),
+      cash: Math.floor(player.cash),
+      unlockedIds,
+      padPaid: player.getPadPaidRecord(),
+      servers: aiSnap.servers,
+      cleaners: aiSnap.cleaners,
+      upgrades: { ...upgradesRef.current },
+    });
+
+    if (ok) {
+      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      setLastSavedText(`Saved at ${timeStr}`);
+    }
+  }, []);
+
+  const syncStats = useCallback(() => {
     if (cityRef.current) setStats(cityRef.current.getOwnershipStats());
     aiRef.current?.emitStaffHud();
-  };
+  }, []);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -72,18 +120,61 @@ export default function CityViewport() {
     const player = new PlayerController(city, {
       onHudChange: (snapshot) => setHud(snapshot),
       onBanner: (text) => setBanner(text),
-      onEntityUnlocked: () => syncStats(),
+      onEntityUnlocked: () => {
+        syncStats();
+        persistGame();
+      },
     });
     playerRef.current = player;
 
     const ai = new AISystem(city, {
-      onSpawnCash: (pos, amount) => player.spawnCashBill(pos, amount),
+      onSpawnCash: (pos, amount) => {
+        const boosted = Math.max(1, Math.round(amount * player.cashMultiplier));
+        player.spawnCashBill(pos, boosted);
+      },
       onStaffChange: (snapshot) => setStaff(snapshot),
       onBanner: (text) => setBanner(text),
     });
     aiRef.current = ai;
     player.attachAI(ai);
+
+    // Restore Versioned Save on Boot (silent unlock, zero lag)
+    const saved = loadSave();
+    if (saved) {
+      saved.unlockedIds.forEach((id) => {
+        const ent = city.entities.get(id);
+        if (ent && !ent.unlocked) {
+          ent.unlocked = true;
+          ent.popProgress = 1;
+          ent.lockedGroup.visible = false;
+          ent.unlockedGroup.visible = true;
+          ent.unlockedGroup.scale.set(1, 1, 1);
+          if (ent.padGroup) ent.padGroup.visible = false;
+        }
+      });
+
+      upgradesRef.current = { ...saved.upgrades };
+      setUpgrades({ ...saved.upgrades });
+      player.restoreProgress(saved.cash, saved.padPaid, saved.upgrades);
+
+      for (let i = 0; i < saved.servers; i++) ai.hireServer();
+      for (let i = 0; i < saved.cleaners; i++) ai.hireCleaner();
+
+      setBanner('WELCOME BACK TO BREW CITY — PROGRESS RESTORED!');
+      const savedTime = new Date(saved.savedAt).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      setLastSavedText(`Restored (${savedTime})`);
+    }
     syncStats();
+
+    // Auto-save timer (every 3s) + save on tab hide / close
+    const saveTimer = window.setInterval(() => persistGame(), 3000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') persistGame();
+    };
+    const onBeforeUnload = () => persistGame();
 
     const keys = new Set<string>();
     let dragging = false;
@@ -128,6 +219,8 @@ export default function CityViewport() {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('resize', onResize);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('beforeunload', onBeforeUnload);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
@@ -152,13 +245,20 @@ export default function CityViewport() {
         player.update(dt, moveX, moveZ);
         desiredTargetRef.current.set(player.root.position.x, 0, player.root.position.z);
 
-        // Auto-open HR Desk panel when walking up to Zone 2 HR Desk
         const nearHr = ai.isNearHRDesk(player.root.position);
         if (nearHr && !hrAutoOpenedRef.current) {
           hrAutoOpenedRef.current = true;
           setHrOpen(true);
         } else if (!nearHr) {
           hrAutoOpenedRef.current = false;
+        }
+
+        const nearHq = player.isNearHQOffice();
+        if (nearHq && !hqAutoOpenedRef.current) {
+          hqAutoOpenedRef.current = true;
+          setUpgradesOpen(true);
+        } else if (!nearHq) {
+          hqAutoOpenedRef.current = false;
         }
       } else {
         player.update(dt, 0, 0);
@@ -181,17 +281,48 @@ export default function CityViewport() {
     rafId = requestAnimationFrame(animate);
 
     return () => {
+      persistGame();
+      window.clearInterval(saveTimer);
       cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('resize', onResize);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       city.dispose();
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
-  }, []);
+  }, [persistGame, syncStats]);
+
+  const handleBuyUpgrade = (id: UpgradeId) => {
+    const player = playerRef.current;
+    if (!player) return;
+
+    const cfg = UPGRADE_LIST.find((u) => u.id === id);
+    if (!cfg) return;
+
+    const currentLv = upgradesRef.current[id];
+    if (currentLv >= cfg.maxLevel) return;
+
+    const cost = getUpgradeCost(id, currentLv);
+    if (!player.spendCash(cost)) {
+      setBanner(`NEED ${formatMoney(cost)} FOR ${cfg.name.toUpperCase()}`);
+      return;
+    }
+
+    const nextLevels: UpgradeLevels = {
+      ...upgradesRef.current,
+      [id]: currentLv + 1,
+    };
+    upgradesRef.current = nextLevels;
+    setUpgrades(nextLevels);
+    player.applyUpgradeLevels(nextLevels);
+    setBanner(`UPGRADED ${cfg.name.toUpperCase()} TO LV.${currentLv + 1}!`);
+    persistGame();
+  };
 
   const handleHireServer = () => {
     const player = playerRef.current;
@@ -200,6 +331,7 @@ export default function CityViewport() {
     const cost = ai.getServerCost();
     if (player.spendCash(cost)) {
       ai.hireServer();
+      persistGame();
     } else {
       setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI SERVER`);
     }
@@ -212,6 +344,7 @@ export default function CityViewport() {
     const cost = ai.getCleanerCost();
     if (player.spendCash(cost)) {
       ai.hireCleaner();
+      persistGame();
     } else {
       setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI CLEANER`);
     }
@@ -227,15 +360,22 @@ export default function CityViewport() {
   };
 
   const handleReset = () => {
+    clearSave();
+    upgradesRef.current = { ...DEFAULT_UPGRADES };
+    setUpgrades({ ...DEFAULT_UPGRADES });
     cityRef.current?.resetToActOne();
     playerRef.current?.reset();
     aiRef.current?.reset();
     setHrOpen(false);
+    setUpgradesOpen(false);
     setMode('play');
     setActiveZone(1);
+    setLastSavedText('Reset to fresh save');
     setBanner('RESET TO ACT 1: STREET TEA CART');
     syncStats();
   };
+
+  const boostedPassive = Math.round(stats.passivePerSec * hud.cashMultiplier);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-sky-200 select-none">
@@ -246,7 +386,7 @@ export default function CityViewport() {
         <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-2xl bg-slate-900/85 px-4 py-2 text-white shadow-lg backdrop-blur">
           <span className="text-base font-extrabold tracking-wide text-emerald-400">BREW EMPIRE</span>
           <span className="rounded-lg bg-emerald-600 px-2.5 py-0.5 text-sm font-extrabold">
-            ${hud.cash.toLocaleString()}
+            {formatMoney(hud.cash)}
           </span>
           <span className="rounded-lg bg-amber-500 px-2.5 py-0.5 text-xs font-bold text-slate-950">
             CUPS: {hud.stackCount}/{hud.maxStack}
@@ -254,19 +394,36 @@ export default function CityViewport() {
           <span className="rounded-lg bg-sky-600 px-2.5 py-0.5 text-xs font-bold">
             QUEUE: {staff.waitingCustomers}
           </span>
+          {hud.cashMultiplier > 1 && (
+            <span className="rounded-lg bg-purple-600 px-2 py-0.5 text-xs font-bold">
+              {hud.cashMultiplier.toFixed(2)}x
+            </span>
+          )}
           {staff.dirtyTables > 0 && (
             <span className="rounded-lg bg-rose-600 px-2.5 py-0.5 text-xs font-bold">
               MESSY: {staff.dirtyTables}
             </span>
           )}
           <span className="hidden rounded-lg bg-slate-700 px-2.5 py-0.5 text-xs font-bold md:inline">
-            CITY: {stats.percent}% {stats.passivePerSec > 0 ? `(+$${stats.passivePerSec}/s)` : ''}
+            CITY: {stats.percent}% {boostedPassive > 0 ? `(+${formatMoney(boostedPassive)}/s)` : ''}
           </span>
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2">
           <button
-            onClick={() => setHrOpen((v) => !v)}
+            onClick={() => {
+              setHrOpen(false);
+              setUpgradesOpen((v) => !v);
+            }}
+            className="rounded-xl bg-purple-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-purple-500"
+          >
+            Upgrades
+          </button>
+          <button
+            onClick={() => {
+              setUpgradesOpen(false);
+              setHrOpen((v) => !v);
+            }}
             className="rounded-xl bg-sky-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-sky-500"
           >
             Staff HR ({staff.servers + staff.cleaners})
@@ -278,7 +435,10 @@ export default function CityViewport() {
             {mode === 'play' ? 'City Map' : 'Play Mode'}
           </button>
           <button
-            onClick={() => playerRef.current?.addCash(500)}
+            onClick={() => {
+              playerRef.current?.addCash(500);
+              persistGame();
+            }}
             className="rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 shadow hover:bg-amber-400"
           >
             +$500 Test
@@ -304,7 +464,7 @@ export default function CityViewport() {
         )}
       </div>
 
-      {/* Staff HR Hiring Modal (100% Global English) */}
+      {/* Staff HR Hiring Modal */}
       {hrOpen && (
         <div className="absolute top-28 right-4 z-30 w-72 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
           <div className="mb-3 flex items-center justify-between">
@@ -354,8 +514,22 @@ export default function CityViewport() {
         </div>
       )}
 
+      {/* Player Upgrades Modal */}
+      <UpgradeModal
+        open={upgradesOpen}
+        cash={hud.cash}
+        levels={upgrades}
+        lastSavedText={lastSavedText}
+        onBuyUpgrade={handleBuyUpgrade}
+        onSaveNow={() => {
+          persistGame();
+          setBanner('GAME PROGRESS SAVED!');
+        }}
+        onClose={() => setUpgradesOpen(false)}
+      />
+
       {/* Virtual Joystick */}
-      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play'} />
+      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play' && !upgradesOpen} />
 
       {/* Bottom Act Navigator (Map Mode) */}
       {mode === 'map' && (
