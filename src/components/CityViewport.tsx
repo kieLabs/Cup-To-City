@@ -4,22 +4,56 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { ZONE_CAMERAS, ZoneId } from '@/data/cities/city1-brew-city';
 import { CityBuilder } from '@/engine/city/CityBuilder';
+import { PlayerController, PlayerHudSnapshot } from '@/engine/player/PlayerController';
+import { AISystem, StaffHudSnapshot } from '@/engine/ai/AISystem';
+import VirtualJoystick from '@/components/VirtualJoystick';
+
+type CameraMode = 'play' | 'map';
 
 export default function CityViewport() {
   const mountRef = useRef<HTMLDivElement>(null);
   const cityRef = useRef<CityBuilder | null>(null);
-  const camTargetRef = useRef(new THREE.Vector3(0, 0, 4));
-  const desiredTargetRef = useRef(new THREE.Vector3(0, 0, 4));
-  const zoomRef = useRef(1.0);
-  const desiredZoomRef = useRef(1.0);
+  const playerRef = useRef<PlayerController | null>(null);
+  const aiRef = useRef<AISystem | null>(null);
+  const joystickRef = useRef({ x: 0, z: 0 });
+  const modeRef = useRef<CameraMode>('play');
+  const hrAutoOpenedRef = useRef(false);
 
+  const camTargetRef = useRef(new THREE.Vector3(0, 0, 3.6));
+  const desiredTargetRef = useRef(new THREE.Vector3(0, 0, 3.6));
+  const zoomRef = useRef(0.85);
+  const desiredZoomRef = useRef(0.85);
+
+  const [mode, setMode] = useState<CameraMode>('play');
   const [activeZone, setActiveZone] = useState<ZoneId>(1);
+  const [hrOpen, setHrOpen] = useState(false);
+  const [hud, setHud] = useState<PlayerHudSnapshot>({
+    cash: 50,
+    stackCount: 0,
+    maxStack: 6,
+    hint: 'Move to the Tea Cart to brew fresh cups!',
+  });
+  const [staff, setStaff] = useState<StaffHudSnapshot>({
+    servers: 0,
+    cleaners: 0,
+    serverCost: 150,
+    cleanerCost: 120,
+    hrDeskUnlocked: false,
+    dirtyTables: 0,
+    waitingCustomers: 0,
+  });
   const [stats, setStats] = useState({ unlocked: 4, total: 35, percent: 11, passivePerSec: 0 });
-  const [banner, setBanner] = useState('Click any glowing BUY pad or switch Acts below');
+  const [banner, setBanner] = useState('BREW EMPIRE — FROM TEA CART TO CITY KING');
 
   const syncStats = () => {
     if (cityRef.current) setStats(cityRef.current.getOwnershipStats());
+    aiRef.current?.emitStaffHud();
   };
+
+  useEffect(() => {
+    modeRef.current = mode;
+    if (mode === 'play') desiredZoomRef.current = 0.85;
+  }, [mode]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -34,27 +68,38 @@ export default function CityViewport() {
 
     const city = new CityBuilder(scene);
     cityRef.current = city;
+
+    const player = new PlayerController(city, {
+      onHudChange: (snapshot) => setHud(snapshot),
+      onBanner: (text) => setBanner(text),
+      onEntityUnlocked: () => syncStats(),
+    });
+    playerRef.current = player;
+
+    const ai = new AISystem(city, {
+      onSpawnCash: (pos, amount) => player.spawnCashBill(pos, amount),
+      onStaffChange: (snapshot) => setStaff(snapshot),
+      onBanner: (text) => setBanner(text),
+    });
+    aiRef.current = ai;
+    player.attachAI(ai);
     syncStats();
 
-    // Controls: WASD + Pointer Drag Pan + Wheel Zoom + Click to Unlock Pad
     const keys = new Set<string>();
     let dragging = false;
-    let pointerDownPos = { x: 0, y: 0 };
     let lastPos = { x: 0, y: 0 };
-    const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2();
 
     const onKeyDown = (e: KeyboardEvent) => keys.add(e.key.toLowerCase());
     const onKeyUp = (e: KeyboardEvent) => keys.delete(e.key.toLowerCase());
 
     const onPointerDown = (e: PointerEvent) => {
+      if (modeRef.current !== 'map') return;
       dragging = true;
-      pointerDownPos = { x: e.clientX, y: e.clientY };
       lastPos = { x: e.clientX, y: e.clientY };
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (!dragging) return;
+      if (!dragging || modeRef.current !== 'map') return;
       const dx = e.clientX - lastPos.x;
       const dy = e.clientY - lastPos.y;
       lastPos = { x: e.clientX, y: e.clientY };
@@ -63,31 +108,14 @@ export default function CityViewport() {
       desiredTargetRef.current.z = THREE.MathUtils.clamp(desiredTargetRef.current.z - dy * panSpeed, -170, 22);
     };
 
-    const onPointerUp = (e: PointerEvent) => {
+    const onPointerUp = () => {
       dragging = false;
-      const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-      if (moved < 6) {
-        const rect = renderer.domElement.getBoundingClientRect();
-        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        raycaster.setFromCamera(pointer, camera);
-        const hits = raycaster.intersectObjects(city.clickablePads, true);
-        if (hits.length > 0) {
-          const entityId = hits[0].object.userData?.entityId as string | undefined;
-          if (entityId) {
-            const ent = city.entities.get(entityId);
-            if (ent && !ent.unlocked) {
-              city.unlockEntity(entityId);
-              setBanner(`BUILT: ${ent.config.label.toUpperCase()}!`);
-              syncStats();
-            }
-          }
-        }
-      }
     };
 
     const onWheel = (e: WheelEvent) => {
-      desiredZoomRef.current = THREE.MathUtils.clamp(desiredZoomRef.current + e.deltaY * 0.0012, 0.7, 3.6);
+      const minZ = modeRef.current === 'play' ? 0.65 : 0.7;
+      const maxZ = modeRef.current === 'play' ? 1.5 : 3.6;
+      desiredZoomRef.current = THREE.MathUtils.clamp(desiredZoomRef.current + e.deltaY * 0.001, minZ, maxZ);
     };
 
     const onResize = () => {
@@ -113,25 +141,39 @@ export default function CityViewport() {
       const dt = (now - lastTime) / 1000;
       lastTime = now;
 
-      // Keyboard pan
-      const moveSpeed = 38 * zoomRef.current * Math.min(dt, 0.05);
-      if (keys.has('w') || keys.has('arrowup')) desiredTargetRef.current.z -= moveSpeed;
-      if (keys.has('s') || keys.has('arrowdown')) desiredTargetRef.current.z += moveSpeed;
-      if (keys.has('a') || keys.has('arrowleft')) desiredTargetRef.current.x -= moveSpeed;
-      if (keys.has('d') || keys.has('arrowright')) desiredTargetRef.current.x += moveSpeed;
+      let moveX = joystickRef.current.x;
+      let moveZ = joystickRef.current.z;
+      if (keys.has('w') || keys.has('arrowup')) moveZ -= 1;
+      if (keys.has('s') || keys.has('arrowdown')) moveZ += 1;
+      if (keys.has('a') || keys.has('arrowleft')) moveX -= 1;
+      if (keys.has('d') || keys.has('arrowright')) moveX += 1;
 
-      desiredTargetRef.current.x = THREE.MathUtils.clamp(desiredTargetRef.current.x, -75, 75);
-      desiredTargetRef.current.z = THREE.MathUtils.clamp(desiredTargetRef.current.z, -170, 22);
+      if (modeRef.current === 'play') {
+        player.update(dt, moveX, moveZ);
+        desiredTargetRef.current.set(player.root.position.x, 0, player.root.position.z);
 
-      // Smooth Isometric Chase Camera Lerp
-      camTargetRef.current.lerp(desiredTargetRef.current, 0.1);
+        // Auto-open HR Desk panel when walking up to Zone 2 HR Desk
+        const nearHr = ai.isNearHRDesk(player.root.position);
+        if (nearHr && !hrAutoOpenedRef.current) {
+          hrAutoOpenedRef.current = true;
+          setHrOpen(true);
+        } else if (!nearHr) {
+          hrAutoOpenedRef.current = false;
+        }
+      } else {
+        player.update(dt, 0, 0);
+        const pan = 36 * zoomRef.current * Math.min(dt, 0.05);
+        desiredTargetRef.current.x = THREE.MathUtils.clamp(desiredTargetRef.current.x + moveX * pan, -75, 75);
+        desiredTargetRef.current.z = THREE.MathUtils.clamp(desiredTargetRef.current.z + moveZ * pan, -170, 22);
+      }
+
+      camTargetRef.current.lerp(desiredTargetRef.current, 0.12);
       zoomRef.current = THREE.MathUtils.lerp(zoomRef.current, desiredZoomRef.current, 0.1);
 
-      const offsetY = 22 * zoomRef.current;
-      const offsetZ = 20 * zoomRef.current;
-      camera.position.set(camTargetRef.current.x, offsetY, camTargetRef.current.z + offsetZ);
-      camera.lookAt(camTargetRef.current.x, 0, camTargetRef.current.z - 2);
+      camera.position.set(camTargetRef.current.x, 20 * zoomRef.current, camTargetRef.current.z + 18 * zoomRef.current);
+      camera.lookAt(camTargetRef.current.x, 0.6, camTargetRef.current.z - 1.5);
 
+      ai.update(dt);
       city.update(dt);
       renderer.render(scene, camera);
     };
@@ -151,7 +193,32 @@ export default function CityViewport() {
     };
   }, []);
 
+  const handleHireServer = () => {
+    const player = playerRef.current;
+    const ai = aiRef.current;
+    if (!player || !ai) return;
+    const cost = ai.getServerCost();
+    if (player.spendCash(cost)) {
+      ai.hireServer();
+    } else {
+      setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI SERVER`);
+    }
+  };
+
+  const handleHireCleaner = () => {
+    const player = playerRef.current;
+    const ai = aiRef.current;
+    if (!player || !ai) return;
+    const cost = ai.getCleanerCost();
+    if (player.spendCash(cost)) {
+      ai.hireCleaner();
+    } else {
+      setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI CLEANER`);
+    }
+  };
+
   const jumpToZone = (zone: ZoneId) => {
+    setMode('map');
     setActiveZone(zone);
     const cam = ZONE_CAMERAS[zone];
     desiredTargetRef.current.set(...cam.target);
@@ -159,84 +226,155 @@ export default function CityViewport() {
     setBanner(cam.name.toUpperCase());
   };
 
-  const handleUnlockZone = () => {
-    cityRef.current?.unlockUpToZone(activeZone);
-    setBanner(`UNLOCKED UP TO ACT ${activeZone}!`);
-    syncStats();
-  };
-
-  const handleUnlockAll = () => {
-    cityRef.current?.unlockUpToZone(6);
-    setBanner('YOU OWN THE ENTIRE BREW CITY!');
-    syncStats();
-  };
-
   const handleReset = () => {
     cityRef.current?.resetToActOne();
-    jumpToZone(1);
+    playerRef.current?.reset();
+    aiRef.current?.reset();
+    setHrOpen(false);
+    setMode('play');
+    setActiveZone(1);
     setBanner('RESET TO ACT 1: STREET TEA CART');
     syncStats();
   };
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-sky-200 select-none">
-      <div ref={mountRef} className="h-full w-full cursor-grab active:cursor-grabbing" />
+      <div ref={mountRef} className="h-full w-full" />
 
-      {/* Top HUD Bar (100% English) */}
+      {/* Top HUD Bar */}
       <div className="pointer-events-none absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex items-center gap-3 rounded-2xl bg-slate-900/85 px-4 py-2 text-white shadow-lg backdrop-blur">
-          <span className="text-lg font-extrabold tracking-wide text-emerald-400">BREW EMPIRE</span>
-          <span className="rounded-lg bg-emerald-600 px-2.5 py-0.5 text-xs font-bold">
-            CITY OWNED: {stats.percent}% ({stats.unlocked}/{stats.total})
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-2xl bg-slate-900/85 px-4 py-2 text-white shadow-lg backdrop-blur">
+          <span className="text-base font-extrabold tracking-wide text-emerald-400">BREW EMPIRE</span>
+          <span className="rounded-lg bg-emerald-600 px-2.5 py-0.5 text-sm font-extrabold">
+            ${hud.cash.toLocaleString()}
           </span>
           <span className="rounded-lg bg-amber-500 px-2.5 py-0.5 text-xs font-bold text-slate-950">
-            +${stats.passivePerSec.toLocaleString()}/sec
+            CUPS: {hud.stackCount}/{hud.maxStack}
+          </span>
+          <span className="rounded-lg bg-sky-600 px-2.5 py-0.5 text-xs font-bold">
+            QUEUE: {staff.waitingCustomers}
+          </span>
+          {staff.dirtyTables > 0 && (
+            <span className="rounded-lg bg-rose-600 px-2.5 py-0.5 text-xs font-bold">
+              MESSY: {staff.dirtyTables}
+            </span>
+          )}
+          <span className="hidden rounded-lg bg-slate-700 px-2.5 py-0.5 text-xs font-bold md:inline">
+            CITY: {stats.percent}% {stats.passivePerSec > 0 ? `(+$${stats.passivePerSec}/s)` : ''}
           </span>
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
           <button
-            onClick={handleUnlockZone}
-            className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-emerald-500"
+            onClick={() => setHrOpen((v) => !v)}
+            className="rounded-xl bg-sky-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-sky-500"
           >
-            Build Act {activeZone}
+            Staff HR ({staff.servers + staff.cleaners})
           </button>
           <button
-            onClick={handleUnlockAll}
+            onClick={() => setMode(mode === 'play' ? 'map' : 'play')}
+            className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-emerald-500"
+          >
+            {mode === 'play' ? 'City Map' : 'Play Mode'}
+          </button>
+          <button
+            onClick={() => playerRef.current?.addCash(500)}
             className="rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 shadow hover:bg-amber-400"
           >
-            Unlock Full City
+            +$500 Test
           </button>
           <button
             onClick={handleReset}
             className="rounded-xl bg-slate-800 px-3 py-2 text-xs font-bold text-slate-200 shadow hover:bg-slate-700"
           >
-            Reset Act 1
+            Reset
           </button>
         </div>
       </div>
 
-      {/* Live Milestone Banner */}
-      <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 rounded-full bg-slate-900/75 px-4 py-1 text-xs font-semibold tracking-wide text-amber-300 backdrop-blur">
-        {banner}
+      {/* Live Milestone & Onboarding Hint */}
+      <div className="pointer-events-none absolute top-16 left-1/2 flex -translate-x-1/2 flex-col items-center gap-1 text-center">
+        <div className="rounded-full bg-slate-900/80 px-4 py-1 text-xs font-bold tracking-wide text-amber-300 backdrop-blur">
+          {banner}
+        </div>
+        {mode === 'play' && (
+          <div className="rounded-full bg-white/90 px-3.5 py-0.5 text-xs font-semibold text-slate-800 shadow">
+            {hud.hint}
+          </div>
+        )}
       </div>
 
-      {/* Bottom Zone Navigator */}
-      <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 flex-wrap justify-center gap-1.5 rounded-2xl bg-slate-900/85 p-2 shadow-xl backdrop-blur">
-        {([1, 2, 3, 4, 5, 6] as ZoneId[]).map((z) => (
-          <button
-            key={z}
-            onClick={() => jumpToZone(z)}
-            className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
-              activeZone === z
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-            }`}
-          >
-            Act {z}
-          </button>
-        ))}
-      </div>
+      {/* Staff HR Hiring Modal (100% Global English) */}
+      {hrOpen && (
+        <div className="absolute top-28 right-4 z-30 w-72 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-extrabold tracking-wide text-emerald-400">HR STAFF DESK</h2>
+              <p className="text-[11px] text-slate-400">
+                {staff.hrDeskUnlocked ? 'Cafe HR Desk Active' : 'Early Hiring Enabled'}
+              </p>
+            </div>
+            <button
+              onClick={() => setHrOpen(false)}
+              className="rounded-lg bg-slate-800 px-2 py-1 text-xs font-bold text-slate-300 hover:bg-slate-700"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between rounded-xl bg-slate-800/90 p-3">
+              <div>
+                <div className="text-xs font-bold text-white">AI Server ({staff.servers}/4)</div>
+                <div className="text-[11px] text-slate-400">Auto-brews & serves queue</div>
+              </div>
+              <button
+                onClick={handleHireServer}
+                disabled={staff.servers >= 4 || hud.cash < staff.serverCost}
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white disabled:bg-slate-700 disabled:text-slate-400"
+              >
+                {staff.servers >= 4 ? 'MAX' : `$${staff.serverCost}`}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl bg-slate-800/90 p-3">
+              <div>
+                <div className="text-xs font-bold text-white">AI Cleaner ({staff.cleaners}/3)</div>
+                <div className="text-[11px] text-slate-400">Clears messy cups to bin</div>
+              </div>
+              <button
+                onClick={handleHireCleaner}
+                disabled={staff.cleaners >= 3 || hud.cash < staff.cleanerCost}
+                className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-slate-950 disabled:bg-slate-700 disabled:text-slate-400"
+              >
+                {staff.cleaners >= 3 ? 'MAX' : `$${staff.cleanerCost}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Virtual Joystick */}
+      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play'} />
+
+      {/* Bottom Act Navigator (Map Mode) */}
+      {mode === 'map' && (
+        <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 flex-wrap justify-center gap-1.5 rounded-2xl bg-slate-900/85 p-2 shadow-xl backdrop-blur">
+          {([1, 2, 3, 4, 5, 6] as ZoneId[]).map((z) => (
+            <button
+              key={z}
+              onClick={() => jumpToZone(z)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                activeZone === z
+                  ? 'bg-emerald-500 text-slate-950'
+                  : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+              }`}
+            >
+              Act {z}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
