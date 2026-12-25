@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CITY_PALETTE } from '@/data/cities/city1-brew-city';
 import { CityBuilder } from '@/engine/city/CityBuilder';
+import { AISystem, CounterZone } from '@/engine/ai/AISystem';
 
 export type BrewProductId = 'hot_tea' | 'iced_tea' | 'pastry';
 
@@ -78,6 +79,7 @@ export class PlayerController {
 
   private readonly city: CityBuilder;
   private readonly callbacks: PlayerCallbacks;
+  private ai?: AISystem;
 
   // Character limbs & carry anchor
   private readonly leftLeg: THREE.Mesh;
@@ -128,6 +130,17 @@ export class PlayerController {
     this.city.scene.add(this.root);
     this.buildInteractionRings();
     this.emitHud();
+  }
+
+  public attachAI(ai: AISystem) {
+    this.ai = ai;
+  }
+
+  public spendCash(amount: number): boolean {
+    if (this.cash < amount) return false;
+    this.cash -= amount;
+    this.emitHud();
+    return true;
   }
 
   private buildBaristaMesh() {
@@ -193,7 +206,6 @@ export class PlayerController {
   }
 
   private buildInteractionRings() {
-    // Visual floor cues for Brew Zone (Tea Cart), Serve Zone (Counter) & Cash Zone
     const ringGeo = new THREE.RingGeometry(1.15, 1.45, 24);
     const specs: Array<{ x: number; z: number; color: number }> = [
       { x: -4.0, z: 3.9, color: CITY_PALETTE.amberGold }, // Kettle Pickup
@@ -259,11 +271,10 @@ export class PlayerController {
     this.emitHud();
   }
 
-  private serveTopCup(counterWorldPos: THREE.Vector3, cashDropPos: THREE.Vector3) {
+  private serveTopCupTo(targetWorldPos: THREE.Vector3, cashDropPos: THREE.Vector3, payout: number) {
     const item = this.stack.pop();
     if (!item) return;
 
-    // Detach cup from player's hands into world space for smooth arc flight
     const startWorld = new THREE.Vector3();
     item.mesh.getWorldPosition(startWorld);
     this.stackAnchor.remove(item.mesh);
@@ -276,9 +287,9 @@ export class PlayerController {
     this.flyingCups.push({
       mesh: item.mesh,
       start: startWorld,
-      end: counterWorldPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 1.6, 1.3, 0)),
+      end: targetWorldPos,
       t: 0,
-      price: item.product.price,
+      price: payout,
       cashTarget: cashDropPos.clone(),
     });
 
@@ -288,7 +299,7 @@ export class PlayerController {
     this.emitHud();
   }
 
-  private spawnCashBill(dropOrigin: THREE.Vector3, value: number) {
+  public spawnCashBill(dropOrigin: THREE.Vector3, value: number) {
     const idx = this.cashBills.length;
     const col = idx % 3;
     const row = Math.floor(idx / 3) % 3;
@@ -359,7 +370,7 @@ export class PlayerController {
     // 3. Tall Cup Stack Spring-Wobble Physics
     this.updateStackWobble(step);
 
-    // 4. Auto-Brewing, Serving, Cash Magnet & Walk-to-Unlock Pads
+    // 4. Auto-Brewing, Serving, Cleaning, Cash Magnet & Walk-to-Unlock Pads
     this.handleStations(step);
     this.updateFlyingCups(step);
     this.updateCashMagnet(step);
@@ -392,7 +403,6 @@ export class PlayerController {
   }
 
   private updateStackWobble(dt: number) {
-    // Convert world acceleration into player's local frame so stack leans back on start & forward on brake
     const accX = (this.velocity.x - this.prevVelocity.x) / Math.max(dt, 0.008);
     const accZ = (this.velocity.z - this.prevVelocity.z) / Math.max(dt, 0.008);
 
@@ -401,7 +411,6 @@ export class PlayerController {
     const localAccX = accX * cosY - accZ * sinY;
     const localAccZ = accX * sinY + accZ * cosY;
 
-    // Spring-damper system
     const stiffness = 62;
     const damping = 7.5;
     const forceX = -localAccX * 0.032 - this.sway.x * stiffness - this.swayVel.x * damping;
@@ -415,7 +424,6 @@ export class PlayerController {
     const walkBob = Math.sin(this.walkCycle) * Math.min(1, Math.hypot(this.velocity.x, this.velocity.z) / this.moveSpeed);
 
     this.stack.forEach((item, i) => {
-      // Pop-in scale
       if (item.pop < 1) {
         item.pop = Math.min(1, item.pop + dt * 6);
         const s = item.pop < 0.7 ? (item.pop / 0.7) * 1.15 : 1.15 - ((item.pop - 0.7) / 0.3) * 0.15;
@@ -463,7 +471,7 @@ export class PlayerController {
       this.brewTimer = Math.min(this.brewTimer, 0.15);
     }
 
-    // Front Counter Serving (Zone 1 Counter + Zone 2 Indoor Counter)
+    // Front Counter Serving (serves queued customers via AISystem)
     const atZ1Counter = Math.hypot(px - 0, pz - 4.5) < 2.1;
     const atZ2Counter =
       Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked) &&
@@ -471,14 +479,29 @@ export class PlayerController {
 
     if ((atZ1Counter || atZ2Counter) && this.stack.length > 0) {
       this.serveTimer += dt;
-      if (this.serveTimer >= 0.2) {
+      if (this.serveTimer >= 0.22) {
         this.serveTimer = 0;
-        const counterPos = atZ2Counter ? new THREE.Vector3(-5.5, 0, -10) : new THREE.Vector3(0, 0, 6);
-        const cashPos = atZ2Counter ? new THREE.Vector3(-1.2, 0, -10) : new THREE.Vector3(3.8, 0, 5.5);
-        this.serveTopCup(counterPos, cashPos);
+        const counter: CounterZone = atZ2Counter ? 'z2' : 'z1';
+        const topItem = this.stack[this.stack.length - 1];
+
+        if (this.ai) {
+          const served = this.ai.serveFrontCustomer(counter, topItem.product.price);
+          if (served) {
+            this.serveTopCupTo(served.targetPos, served.cashPos, served.payout);
+          } else {
+            this.setHint('Waiting for customers at the counter...');
+            this.emitHud();
+          }
+        }
       }
     } else {
       this.serveTimer = 0;
+    }
+
+    // Auto-clean dirty tables when player walks next to them
+    if (this.ai && this.ai.tryCleanNearbyTable(this.root.position, dt)) {
+      this.setHint('Table cleaned! New customers can sit now.');
+      this.emitHud();
     }
 
     // Trash Bin Dump (optional reset if carrying unwanted items)
@@ -497,7 +520,7 @@ export class PlayerController {
       fc.t += dt * 4.5;
       const p = Math.min(1, fc.t);
       fc.mesh.position.lerpVectors(fc.start, fc.end, p);
-      fc.mesh.position.y += Math.sin(p * Math.PI) * 1.1; // Smooth arc
+      fc.mesh.position.y += Math.sin(p * Math.PI) * 1.1;
 
       if (fc.t >= 1) {
         this.city.scene.remove(fc.mesh);
@@ -600,6 +623,10 @@ export class PlayerController {
     while (this.stack.length > 0) {
       const item = this.stack.pop()!;
       this.stackAnchor.remove(item.mesh);
+    }
+    while (this.flyingCups.length > 0) {
+      const fc = this.flyingCups.pop()!;
+      this.city.scene.remove(fc.mesh);
     }
     while (this.cashBills.length > 0) {
       const b = this.cashBills.pop()!;
