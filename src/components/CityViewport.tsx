@@ -18,6 +18,7 @@ import {
   UpgradeLevels,
   writeSave,
 } from '@/engine/save/SaveManager';
+import { audio } from '@/engine/audio/AudioManager';
 import VirtualJoystick from '@/components/VirtualJoystick';
 import UpgradeModal from '@/components/UpgradeModal';
 
@@ -41,6 +42,7 @@ export default function CityViewport() {
 
   const [mode, setMode] = useState<CameraMode>('play');
   const [activeZone, setActiveZone] = useState<ZoneId>(1);
+  const [muted, setMuted] = useState(false);
   const [hrOpen, setHrOpen] = useState(false);
   const [upgradesOpen, setUpgradesOpen] = useState(false);
   const [upgrades, setUpgrades] = useState<UpgradeLevels>({ ...DEFAULT_UPGRADES });
@@ -104,6 +106,17 @@ export default function CityViewport() {
   }, [mode]);
 
   useEffect(() => {
+    setMuted(audio.initMuteFromStorage());
+    const unlockAudio = () => audio.unlock();
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    window.addEventListener('keydown', unlockAudio, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+  }, []);
+
+  useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
@@ -133,12 +146,15 @@ export default function CityViewport() {
         player.spawnCashBill(pos, boosted);
       },
       onStaffChange: (snapshot) => setStaff(snapshot),
-      onBanner: (text) => setBanner(text),
+      onBanner: (text) => {
+        setBanner(text);
+        if (text.startsWith('VIP')) audio.playVipArrival();
+      },
     });
     aiRef.current = ai;
     player.attachAI(ai);
 
-    // Restore Versioned Save on Boot (silent unlock, zero lag)
+    // Restore Versioned Save on Boot (silent restore, zero audio spam)
     const saved = loadSave();
     if (saved) {
       saved.unlockedIds.forEach((id) => {
@@ -169,7 +185,6 @@ export default function CityViewport() {
     }
     syncStats();
 
-    // Auto-save timer (every 3s) + save on tab hide / close
     const saveTimer = window.setInterval(() => persistGame(), 3000);
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') persistGame();
@@ -297,6 +312,10 @@ export default function CityViewport() {
     };
   }, [persistGame, syncStats]);
 
+  const handleToggleMute = () => {
+    setMuted(audio.toggleMute());
+  };
+
   const handleBuyUpgrade = (id: UpgradeId) => {
     const player = playerRef.current;
     if (!player) return;
@@ -309,6 +328,7 @@ export default function CityViewport() {
 
     const cost = getUpgradeCost(id, currentLv);
     if (!player.spendCash(cost)) {
+      audio.playError();
       setBanner(`NEED ${formatMoney(cost)} FOR ${cfg.name.toUpperCase()}`);
       return;
     }
@@ -320,6 +340,7 @@ export default function CityViewport() {
     upgradesRef.current = nextLevels;
     setUpgrades(nextLevels);
     player.applyUpgradeLevels(nextLevels);
+    audio.playUpgradeChime();
     setBanner(`UPGRADED ${cfg.name.toUpperCase()} TO LV.${currentLv + 1}!`);
     persistGame();
   };
@@ -331,8 +352,10 @@ export default function CityViewport() {
     const cost = ai.getServerCost();
     if (player.spendCash(cost)) {
       ai.hireServer();
+      audio.playUpgradeChime();
       persistGame();
     } else {
+      audio.playError();
       setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI SERVER`);
     }
   };
@@ -344,8 +367,10 @@ export default function CityViewport() {
     const cost = ai.getCleanerCost();
     if (player.spendCash(cost)) {
       ai.hireCleaner();
+      audio.playUpgradeChime();
       persistGame();
     } else {
+      audio.playError();
       setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI CLEANER`);
     }
   };
@@ -410,6 +435,17 @@ export default function CityViewport() {
         </div>
 
         <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleToggleMute}
+            aria-label={muted ? 'Unmute Sound' : 'Mute Sound'}
+            className={`rounded-xl px-3 py-2 text-xs font-bold shadow transition ${
+              muted
+                ? 'bg-rose-600 text-white hover:bg-rose-500'
+                : 'bg-slate-900/90 text-emerald-300 hover:bg-slate-800'
+            }`}
+          >
+            {muted ? 'Muted' : 'Sound ON'}
+          </button>
           <button
             onClick={() => {
               setHrOpen(false);
@@ -523,6 +559,7 @@ export default function CityViewport() {
         onBuyUpgrade={handleBuyUpgrade}
         onSaveNow={() => {
           persistGame();
+          audio.playUpgradeChime();
           setBanner('GAME PROGRESS SAVED!');
         }}
         onClose={() => setUpgradesOpen(false)}
