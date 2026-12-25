@@ -7,6 +7,7 @@ import {
   DEFAULT_UPGRADES,
   UpgradeLevels,
 } from '@/engine/save/SaveManager';
+import { audio } from '@/engine/audio/AudioManager';
 
 export type BrewProductId = 'hot_tea' | 'iced_tea' | 'pastry';
 
@@ -296,6 +297,8 @@ export class PlayerController {
     this.stackAnchor.add(mesh);
     this.stack.push({ product, mesh, pop: 0.01 });
 
+    audio.playBrewPop(this.stack.length);
+
     if (this.stack.length === this.maxStack) {
       this.setHint('Stack full! Carry cups to the Front Counter.');
     } else {
@@ -307,6 +310,8 @@ export class PlayerController {
   private serveTopCupTo(targetWorldPos: THREE.Vector3, cashDropPos: THREE.Vector3, payout: number) {
     const item = this.stack.pop();
     if (!item) return;
+
+    audio.playServeSwoosh();
 
     const startWorld = new THREE.Vector3();
     item.mesh.getWorldPosition(startWorld);
@@ -524,6 +529,7 @@ export class PlayerController {
     }
 
     if (this.ai && this.ai.tryCleanNearbyTable(this.root.position, dt)) {
+      audio.playCleanPop();
       this.setHint('Table cleaned! New customers can sit now.');
       this.emitHud();
     }
@@ -573,6 +579,7 @@ export class PlayerController {
           this.city.scene.remove(bill.mesh);
           this.cashBills.splice(i, 1);
           collectedAny = true;
+          audio.playCashChime();
         }
       }
     }
@@ -606,10 +613,12 @@ export class PlayerController {
           if (nextPaid >= ent.config.cost) {
             this.city.unlockEntity(ent.id);
             this.padPaid.delete(ent.id);
+            audio.playUnlockFanfare(ent.config.zone >= 5);
             this.callbacks.onBanner(`BUILT: ${ent.config.label.toUpperCase()}!`);
             this.callbacks.onEntityUnlocked();
             this.setHint(`${ent.config.label} unlocked! Keep growing Brew City.`);
           } else {
+            audio.playPadTick();
             this.callbacks.onBanner(
               `BUILDING ${ent.config.label.toUpperCase()} — $${(ent.config.cost - nextPaid).toLocaleString()} LEFT`
             );
@@ -634,6 +643,7 @@ export class PlayerController {
 
   public addCash(amount: number) {
     this.cash += amount;
+    audio.playCashChime();
     this.emitHud();
   }
 
