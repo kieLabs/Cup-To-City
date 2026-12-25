@@ -1,5 +1,4 @@
 name: Deploy Brew Empire to GitHub Pages
-
 on:
   push:
     branches: ['main']
