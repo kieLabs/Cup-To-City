@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import { CITY_PALETTE } from '@/data/cities/city1-brew-city';
 import { CityBuilder } from '@/engine/city/CityBuilder';
 import { AISystem, CounterZone } from '@/engine/ai/AISystem';
+import {
+  computePlayerStats,
+  DEFAULT_UPGRADES,
+  UpgradeLevels,
+} from '@/engine/save/SaveManager';
 
 export type BrewProductId = 'hot_tea' | 'iced_tea' | 'pastry';
 
@@ -62,6 +67,7 @@ export interface PlayerHudSnapshot {
   cash: number;
   stackCount: number;
   maxStack: number;
+  cashMultiplier: number;
   hint: string;
 }
 
@@ -76,6 +82,8 @@ export class PlayerController {
   public cash = 50;
   public maxStack = 6;
   public moveSpeed = 9.5;
+  public brewInterval = 0.36;
+  public cashMultiplier = 1.0;
 
   private readonly city: CityBuilder;
   private readonly callbacks: PlayerCallbacks;
@@ -136,6 +144,38 @@ export class PlayerController {
     this.ai = ai;
   }
 
+  public applyUpgradeLevels(levels: UpgradeLevels) {
+    const computed = computePlayerStats(levels);
+    this.moveSpeed = computed.moveSpeed;
+    this.maxStack = computed.maxStack;
+    this.brewInterval = computed.brewInterval;
+    this.cashMultiplier = computed.cashMultiplier;
+    this.emitHud();
+  }
+
+  public getPadPaidRecord(): Record<string, number> {
+    const out: Record<string, number> = {};
+    this.padPaid.forEach((v, k) => {
+      if (v > 0) out[k] = Math.floor(v);
+    });
+    return out;
+  }
+
+  public restoreProgress(cash: number, padPaid: Record<string, number>, upgrades: UpgradeLevels) {
+    this.cash = Math.max(0, Math.floor(cash));
+    this.padPaid.clear();
+    Object.entries(padPaid).forEach(([k, v]) => {
+      if (v > 0) this.padPaid.set(k, Math.floor(v));
+    });
+    this.applyUpgradeLevels(upgrades);
+  }
+
+  public isNearHQOffice(): boolean {
+    const hqUnlocked = Boolean(this.city.entities.get('z3_hq_office')?.unlocked);
+    if (!hqUnlocked) return false;
+    return Math.hypot(this.root.position.x - -38.5, this.root.position.z - -4.0) < 3.2;
+  }
+
   public spendCash(amount: number): boolean {
     if (this.cash < amount) return false;
     this.cash -= amount;
@@ -148,13 +188,11 @@ export class PlayerController {
     const skinMat = mats.get('baristaSkin', 0xfdba74);
     const pantsMat = mats.get('baristaPants', 0x1e293b);
 
-    // Soft blob shadow under player
     const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.68, 16), mats.shadowBlob);
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.16;
     this.root.add(shadow);
 
-    // Legs
     const legGeo = new THREE.BoxGeometry(0.26, 0.65, 0.26);
     const leftLeg = new THREE.Mesh(legGeo, pantsMat);
     leftLeg.position.set(-0.18, 0.48, 0);
@@ -162,14 +200,12 @@ export class PlayerController {
     rightLeg.position.set(0.18, 0.48, 0);
     this.root.add(leftLeg, rightLeg);
 
-    // Torso + Brew Empire Apron
     const torso = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.82, 0.42), mats.warmCream);
     torso.position.y = 1.15;
     const apron = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.72, 0.08), mats.brewGreen);
     apron.position.set(0, 1.08, 0.22);
     this.bodyGroup.add(torso, apron);
 
-    // Head + Visor Cap
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.56, 0.56), skinMat);
     head.position.y = 1.88;
     const capTop = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.18, 0.6), mats.brewGreen);
@@ -177,7 +213,6 @@ export class PlayerController {
     const capBrim = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.07, 0.28), mats.amberGold);
     capBrim.position.set(0, 2.1, 0.36);
 
-    // Simple crisp eyes
     const eyeGeo = new THREE.BoxGeometry(0.08, 0.08, 0.05);
     const leftEye = new THREE.Mesh(eyeGeo, mats.darkRoof);
     leftEye.position.set(-0.13, 1.9, 0.28);
@@ -185,7 +220,6 @@ export class PlayerController {
     rightEye.position.set(0.13, 1.9, 0.28);
     this.bodyGroup.add(head, capTop, capBrim, leftEye, rightEye);
 
-    // Arms
     const armGeo = new THREE.BoxGeometry(0.22, 0.62, 0.22);
     const leftArm = new THREE.Mesh(armGeo, mats.warmCream);
     leftArm.position.set(-0.48, 1.18, 0.12);
@@ -193,7 +227,6 @@ export class PlayerController {
     rightArm.position.set(0.48, 1.18, 0.12);
     this.bodyGroup.add(leftArm, rightArm);
 
-    // Tray & Stack Anchor held in front of player
     this.stackAnchor.position.set(0, 1.12, 0.62);
     const tray = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.34, 0.06, 12), mats.darkRoof);
     tray.position.y = -0.05;
@@ -208,9 +241,9 @@ export class PlayerController {
   private buildInteractionRings() {
     const ringGeo = new THREE.RingGeometry(1.15, 1.45, 24);
     const specs: Array<{ x: number; z: number; color: number }> = [
-      { x: -4.0, z: 3.9, color: CITY_PALETTE.amberGold }, // Kettle Pickup
-      { x: 0.0, z: 4.5, color: CITY_PALETTE.brewGreen },  // Front Counter Serve
-      { x: 3.8, z: 5.5, color: CITY_PALETTE.cashGreen },  // Cash Pickup
+      { x: -4.0, z: 3.9, color: CITY_PALETTE.amberGold },
+      { x: 0.0, z: 4.5, color: CITY_PALETTE.brewGreen },
+      { x: 3.8, z: 5.5, color: CITY_PALETTE.cashGreen },
     ];
 
     specs.forEach((s, idx) => {
@@ -321,7 +354,6 @@ export class PlayerController {
   public update(dt: number, inputX: number, inputZ: number) {
     const step = Math.min(dt, 0.05);
 
-    // 1. Smooth Movement + Velocity
     const mag = Math.hypot(inputX, inputZ);
     const normX = mag > 1 ? inputX / mag : inputX;
     const normZ = mag > 1 ? inputZ / mag : inputZ;
@@ -338,7 +370,6 @@ export class PlayerController {
     this.root.position.z = THREE.MathUtils.clamp(this.root.position.z + this.velocity.z * step, -168, 20);
     this.resolveSolidCollisions();
 
-    // 2. Character Facing + Walk Animation
     const speed = Math.hypot(this.velocity.x, this.velocity.z);
     if (speed > 0.25) {
       const targetAngle = Math.atan2(this.velocity.x, this.velocity.z);
@@ -358,7 +389,6 @@ export class PlayerController {
       this.bodyGroup.position.y = THREE.MathUtils.lerp(this.bodyGroup.position.y, 0, step * 10);
     }
 
-    // Hold arms forward when carrying cups
     const armLift = this.stack.length > 0 ? -1.15 : Math.sin(this.walkCycle) * (speed > 0.25 ? 0.45 : 0);
     this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, armLift, step * 12);
     this.rightArm.rotation.x = THREE.MathUtils.lerp(
@@ -367,17 +397,13 @@ export class PlayerController {
       step * 12
     );
 
-    // 3. Tall Cup Stack Spring-Wobble Physics
     this.updateStackWobble(step);
-
-    // 4. Auto-Brewing, Serving, Cleaning, Cash Magnet & Walk-to-Unlock Pads
     this.handleStations(step);
     this.updateFlyingCups(step);
     this.updateCashMagnet(step);
     this.handleUnlockPads(step);
     this.handlePassiveIncome(step);
 
-    // 5. Subtle Floor Ring Pulse
     const pulse = 1 + Math.sin(performance.now() * 0.005) * 0.07;
     this.zoneRings.forEach((r) => r.scale.set(pulse, pulse, 1));
   }
@@ -430,14 +456,14 @@ export class PlayerController {
         item.mesh.scale.set(s, s, s);
       }
 
-      const curve = Math.pow(i, 1.32);
+      const curve = Math.pow(Math.min(i, 12), 1.25);
       item.mesh.position.set(
-        this.sway.x * curve * 0.048 + walkBob * i * 0.012,
+        this.sway.x * curve * 0.042 + walkBob * Math.min(i, 10) * 0.01,
         i * 0.33,
-        this.sway.y * curve * 0.048
+        this.sway.y * curve * 0.042
       );
-      item.mesh.rotation.z = -this.sway.x * i * 0.045;
-      item.mesh.rotation.x = this.sway.y * i * 0.045;
+      item.mesh.rotation.z = -this.sway.x * Math.min(i, 10) * 0.04;
+      item.mesh.rotation.x = this.sway.y * Math.min(i, 10) * 0.04;
     });
   }
 
@@ -445,7 +471,6 @@ export class PlayerController {
     const px = this.root.position.x;
     const pz = this.root.position.z;
 
-    // Brew Stations (Zone 1 Tea Cart + Zone 2 Machines when unlocked)
     let activeBrewProduct: BrewProductId | null = null;
     if (Math.hypot(px - -4.0, pz - 3.9) < 2.1 || Math.hypot(px - -4.0, pz - 2.0) < 2.8) {
       activeBrewProduct = 'hot_tea';
@@ -463,15 +488,14 @@ export class PlayerController {
 
     if (activeBrewProduct && this.stack.length < this.maxStack) {
       this.brewTimer += dt;
-      if (this.brewTimer >= 0.36) {
+      if (this.brewTimer >= this.brewInterval) {
         this.brewTimer = 0;
         this.addCupToStack(PRODUCTS[activeBrewProduct]);
       }
     } else {
-      this.brewTimer = Math.min(this.brewTimer, 0.15);
+      this.brewTimer = Math.min(this.brewTimer, this.brewInterval * 0.4);
     }
 
-    // Front Counter Serving (serves queued customers via AISystem)
     const atZ1Counter = Math.hypot(px - 0, pz - 4.5) < 2.1;
     const atZ2Counter =
       Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked) &&
@@ -479,7 +503,7 @@ export class PlayerController {
 
     if ((atZ1Counter || atZ2Counter) && this.stack.length > 0) {
       this.serveTimer += dt;
-      if (this.serveTimer >= 0.22) {
+      if (this.serveTimer >= 0.2) {
         this.serveTimer = 0;
         const counter: CounterZone = atZ2Counter ? 'z2' : 'z1';
         const topItem = this.stack[this.stack.length - 1];
@@ -487,7 +511,8 @@ export class PlayerController {
         if (this.ai) {
           const served = this.ai.serveFrontCustomer(counter, topItem.product.price);
           if (served) {
-            this.serveTopCupTo(served.targetPos, served.cashPos, served.payout);
+            const boostedPayout = Math.max(1, Math.round(served.payout * this.cashMultiplier));
+            this.serveTopCupTo(served.targetPos, served.cashPos, boostedPayout);
           } else {
             this.setHint('Waiting for customers at the counter...');
             this.emitHud();
@@ -498,13 +523,11 @@ export class PlayerController {
       this.serveTimer = 0;
     }
 
-    // Auto-clean dirty tables when player walks next to them
     if (this.ai && this.ai.tryCleanNearbyTable(this.root.position, dt)) {
       this.setHint('Table cleaned! New customers can sit now.');
       this.emitHud();
     }
 
-    // Trash Bin Dump (optional reset if carrying unwanted items)
     if (Math.hypot(px - -7.0, pz - 2.0) < 1.5 && this.stack.length > 0) {
       const removed = this.stack.pop();
       if (removed) {
@@ -582,6 +605,7 @@ export class PlayerController {
 
           if (nextPaid >= ent.config.cost) {
             this.city.unlockEntity(ent.id);
+            this.padPaid.delete(ent.id);
             this.callbacks.onBanner(`BUILT: ${ent.config.label.toUpperCase()}!`);
             this.callbacks.onEntityUnlocked();
             this.setHint(`${ent.config.label} unlocked! Keep growing Brew City.`);
@@ -602,7 +626,7 @@ export class PlayerController {
       this.passiveTimer = 0;
       const { passivePerSec } = this.city.getOwnershipStats();
       if (passivePerSec > 0) {
-        this.cash += passivePerSec;
+        this.cash += Math.round(passivePerSec * this.cashMultiplier);
         this.emitHud();
       }
     }
@@ -619,6 +643,7 @@ export class PlayerController {
     this.velocity.set(0, 0, 0);
     this.cash = 50;
     this.padPaid.clear();
+    this.applyUpgradeLevels({ ...DEFAULT_UPGRADES });
 
     while (this.stack.length > 0) {
       const item = this.stack.pop()!;
@@ -645,6 +670,7 @@ export class PlayerController {
       cash: Math.floor(this.cash),
       stackCount: this.stack.length,
       maxStack: this.maxStack,
+      cashMultiplier: this.cashMultiplier,
       hint: this.lastHint,
     });
   }
