@@ -3,6 +3,21 @@ import { CITY_PALETTE } from '@/data/cities/city1-brew-city';
 import { CityBuilder } from '@/engine/city/CityBuilder';
 
 export type CounterZone = 'z1' | 'z2';
+export type CounterProductId = 'hot_tea' | 'iced_tea' | 'pastry';
+export type ServerRole = 'cashier_z1' | 'tea_runner' | 'food_runner' | 'cashier_z2';
+
+export interface MiniMapActor {
+  x: number;
+  z: number;
+  kind: 'customer' | 'vip' | 'server' | 'cleaner';
+}
+
+interface CounterStockItem {
+  productId: CounterProductId;
+  price: number;
+  mesh: THREE.Group;
+  slotIndex: number;
+}
 
 interface TableSlot {
   id: string;
@@ -23,7 +38,7 @@ interface CustomerAgent {
   root: THREE.Group;
   leftLeg: THREE.Mesh;
   rightLeg: THREE.Mesh;
-  heldCup: THREE.Group;
+  heldItem: THREE.Group;
   bubbleMesh: THREE.Mesh;
   state: CustomerState;
   counter: CounterZone;
@@ -38,17 +53,31 @@ interface CustomerAgent {
   speed: number;
 }
 
-type ServerState = 'to_brew' | 'brewing' | 'to_serve' | 'serving';
+type ServerState =
+  | 'to_post'
+  | 'at_post'
+  | 'to_fetch'
+  | 'fetching'
+  | 'to_deposit'
+  | 'depositing'
+  | 'covering_counter';
 
 interface ServerStaffAgent {
   id: number;
+  role: ServerRole;
+  assignedCounter: CounterZone;
   root: THREE.Group;
   leftLeg: THREE.Mesh;
   rightLeg: THREE.Mesh;
   stackAnchor: THREE.Group;
-  cups: THREE.Group[];
+  carried: Array<{ productId: CounterProductId; price: number; mesh: THREE.Group }>;
   state: ServerState;
+  fetchProduct: CounterProductId;
+  fetchPos: THREE.Vector3;
+  depositPos: THREE.Vector3;
+  postPos: THREE.Vector3;
   timer: number;
+  emptyWaitTimer: number;
   walkCycle: number;
   speed: number;
   maxStack: number;
@@ -83,6 +112,9 @@ export interface StaffHudSnapshot {
   hrDeskUnlocked: boolean;
   dirtyTables: number;
   waitingCustomers: number;
+  z1CounterStock: number;
+  z2CounterStock: number;
+  nextServerRoleLabel: string;
 }
 
 export interface AICallbacks {
@@ -97,6 +129,27 @@ const Z1_QUEUE_ANCHOR = new THREE.Vector3(0, 0, 7.6);
 const Z2_QUEUE_ANCHOR = new THREE.Vector3(-5.5, 0, -7.8);
 const Z1_CASH_DROP = new THREE.Vector3(3.8, 0, 5.5);
 const Z2_CASH_DROP = new THREE.Vector3(-1.2, 0, -10.0);
+const MAX_COUNTER_STOCK = 12;
+
+const ROLE_ORDER: ServerRole[] = ['cashier_z1', 'tea_runner', 'food_runner', 'cashier_z2'];
+const ROLE_LABELS: Record<ServerRole, string> = {
+  cashier_z1: 'Cashier (Sells at Counter)',
+  tea_runner: 'Tea Runner (Restocks + Backup)',
+  food_runner: 'Food & Iced Tea Runner',
+  cashier_z2: 'Cafe Cashier / Flex Runner',
+};
+const ROLE_BADGES: Record<ServerRole, { text: string; bg: string; fg: string; shirt: number; hat: number }> = {
+  cashier_z1: { text: 'CASHIER', bg: '#16A34A', fg: '#FFFFFF', shirt: 0x0284c7, hat: CITY_PALETTE.brewGreen },
+  tea_runner: { text: 'TEA RUNNER', bg: '#0D9488', fg: '#FFFFFF', shirt: 0x0d9488, hat: CITY_PALETTE.amberGold },
+  food_runner: { text: 'FOOD RUNNER', bg: '#EA580C', fg: '#FFFFFF', shirt: 0xea580c, hat: CITY_PALETTE.warmCream },
+  cashier_z2: { text: 'CAFE DEALER', bg: '#7C3AED', fg: '#FFFFFF', shirt: 0x7c3aed, hat: CITY_PALETTE.goldBright },
+};
+
+const PRODUCT_PRICES: Record<CounterProductId, number> = {
+  hot_tea: 5,
+  iced_tea: 12,
+  pastry: 25,
+};
 
 export class AISystem {
   private readonly city: CityBuilder;
@@ -108,6 +161,11 @@ export class AISystem {
   private readonly tableSlots: TableSlot[] = [];
   private readonly flyingTrash: FlyingTrash[] = [];
   private readonly bubbleCache = new Map<string, THREE.MeshBasicMaterial>();
+
+  private readonly counterStocks: Record<CounterZone, CounterStockItem[]> = {
+    z1: [],
+    z2: [],
+  };
 
   private nextId = 1;
   private customerSpawnCount = 0;
@@ -123,7 +181,6 @@ export class AISystem {
   }
 
   private initTableSlots() {
-    // Zone 1 Standing Tables
     this.tableSlots.push(
       {
         id: 't_z1_1',
@@ -145,7 +202,6 @@ export class AISystem {
       }
     );
 
-    // Zone 2 Indoor Dining Wing A (z2_dining_1 at x=1, z=-16 -> 3 tables)
     [-2.6, 1.0, 4.6].forEach((tx, idx) => {
       this.tableSlots.push({
         id: `t_z2_a_${idx}`,
@@ -158,7 +214,6 @@ export class AISystem {
       });
     });
 
-    // Zone 2 Indoor Dining Wing B (z2_dining_2 at x=1, z=-24 -> 3 tables)
     [-2.6, 1.0, 4.6].forEach((tx, idx) => {
       this.tableSlots.push({
         id: `t_z2_b_${idx}`,
@@ -177,22 +232,22 @@ export class AISystem {
     if (!this.bubbleCache.has(key)) {
       const canvas = document.createElement('canvas');
       canvas.width = 256;
-      canvas.height = 96;
+      canvas.height = 88;
       const ctx = canvas.getContext('2d')!;
 
       ctx.fillStyle = bg;
       ctx.beginPath();
-      ctx.roundRect(6, 6, 244, 84, 24);
+      ctx.roundRect(6, 6, 244, 76, 22);
       ctx.fill();
       ctx.lineWidth = 6;
       ctx.strokeStyle = '#0F172A';
       ctx.stroke();
 
       ctx.fillStyle = fg;
-      ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+      ctx.font = 'bold 30px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(text, 128, 49);
+      ctx.fillText(text, 128, 45);
 
       const tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -201,35 +256,148 @@ export class AISystem {
     return this.bubbleCache.get(key)!;
   }
 
-  private createCupProp(color = CITY_PALETTE.warmCream): THREE.Group {
+  // Builds crisp 3D Tea Cup, Iced Tea Cup (with straw), or Layered Cafe Burger
+  public createProductProp(productId: CounterProductId): THREE.Group {
     const g = new THREE.Group();
     const mats = this.city.mats;
-    const body = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.16, 0.12, 0.3, 8),
-      mats.get(`ai_cup_${color}`, color)
-    );
-    body.position.y = 0.15;
-    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.13, 0.1, 8), mats.brewGreen);
-    sleeve.position.y = 0.14;
-    const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.17, 0.05, 8), mats.white);
-    lid.position.y = 0.31;
-    g.add(body, sleeve, lid);
+
+    if (productId === 'pastry') {
+      // Low-poly Cafe Burger on plate
+      const plate = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.22, 0.04, 10), mats.white);
+      plate.position.y = 0.02;
+      const bottomBun = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.19, 0.09, 10), mats.amberGold);
+      bottomBun.position.y = 0.08;
+      const patty = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.21, 0.07, 10), mats.wood);
+      patty.position.y = 0.15;
+      const lettuce = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.04, 10), mats.parkGrass);
+      lettuce.position.y = 0.2;
+      const topBun = new THREE.Mesh(new THREE.SphereGeometry(0.2, 10, 8), mats.amberGold);
+      topBun.scale.set(1, 0.55, 1);
+      topBun.position.y = 0.24;
+      g.add(plate, bottomBun, patty, lettuce, topBun);
+    } else if (productId === 'iced_tea') {
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.12, 0.34, 10), mats.glass);
+      body.position.y = 0.17;
+      const drink = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.14, 0.1, 0.24, 10),
+        mats.get('icedTeaLiquid', 0x0284c7)
+      );
+      drink.position.y = 0.14;
+      const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.04, 10), mats.white);
+      lid.position.y = 0.34;
+      const straw = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.22, 6), mats.brewGreen);
+      straw.position.set(0.04, 0.42, 0);
+      straw.rotation.z = -0.18;
+      g.add(body, drink, lid, straw);
+    } else {
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.12, 0.3, 10), mats.warmCream);
+      body.position.y = 0.15;
+      const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.155, 0.135, 0.11, 10), mats.brewGreen);
+      sleeve.position.y = 0.14;
+      const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.17, 0.05, 10), mats.white);
+      lid.position.y = 0.31;
+      g.add(body, sleeve, lid);
+    }
+
     return g;
   }
 
-  private buildLowPolyHumanoid(shirtColor: number, hatColor?: number, isVip = false) {
+  private createTrashCupProp(): THREE.Group {
+    const g = new THREE.Group();
+    const mats = this.city.mats;
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.11, 0.28, 8), mats.lockedSlate);
+    body.position.y = 0.14;
+    g.add(body);
+    return g;
+  }
+
+  // ==================== VISIBLE COUNTER DISPLAY STOCK ====================
+
+  public getCounterSlotWorldPos(counter: CounterZone, index: number): THREE.Vector3 {
+    const col = index % 6;
+    const row = Math.floor(index / 6);
+    if (counter === 'z1') {
+      // Neatly arranged across z1_serve_counter (x: -1.65..+0.65, z: 5.75..6.25, y: 1.26)
+      return new THREE.Vector3(-1.65 + col * 0.46, 1.26, 5.76 + row * 0.46);
+    }
+    // Neatly arranged across z2 indoor main counter (world x: -8.2..-2.8, z: -10.3..-9.7, y: 1.43)
+    return new THREE.Vector3(-8.2 + col * 0.96, 1.43, -10.3 + row * 0.56);
+  }
+
+  public hasCounterSpace(counter: CounterZone): boolean {
+    return this.counterStocks[counter].length < MAX_COUNTER_STOCK;
+  }
+
+  public getCounterStockCount(counter: CounterZone): number {
+    return this.counterStocks[counter].length;
+  }
+
+  public getNextCounterDropPos(counter: CounterZone): THREE.Vector3 {
+    const idx = Math.min(this.counterStocks[counter].length, MAX_COUNTER_STOCK - 1);
+    return this.getCounterSlotWorldPos(counter, idx);
+  }
+
+  public placeItemOnCounter(counter: CounterZone, productId: CounterProductId, price: number): boolean {
+    const list = this.counterStocks[counter];
+    if (list.length >= MAX_COUNTER_STOCK) return false;
+
+    const usedSlots = new Set(list.map((it) => it.slotIndex));
+    let slotIndex = 0;
+    while (usedSlots.has(slotIndex) && slotIndex < MAX_COUNTER_STOCK) slotIndex++;
+
+    const mesh = this.createProductProp(productId);
+    mesh.position.copy(this.getCounterSlotWorldPos(counter, slotIndex));
+    this.city.scene.add(mesh);
+
+    list.push({ productId, price, mesh, slotIndex });
+    this.emitStaffHud();
+    return true;
+  }
+
+  private popItemFromCounter(counter: CounterZone): { productId: CounterProductId; price: number } | null {
+    const list = this.counterStocks[counter];
+    if (list.length === 0) return null;
+    const item = list.pop()!;
+    this.city.scene.remove(item.mesh);
+    this.emitStaffHud();
+    return { productId: item.productId, price: item.price };
+  }
+
+  // Serves front customer directly from items placed on the counter table
+  public serveFromCounterStock(
+    counter: CounterZone
+  ): { targetPos: THREE.Vector3; cashPos: THREE.Vector3; payout: number; isVip: boolean; productId: CounterProductId } | null {
+    if (this.counterStocks[counter].length === 0) return null;
+    const front = this.customers.find(
+      (c) => c.counter === counter && c.state === 'queuing' && c.queueIndex === 0
+    );
+    if (!front) return null;
+
+    const taken = this.popItemFromCounter(counter);
+    if (!taken) return null;
+
+    const res = this.deliverToCustomer(front, counter, taken.price, taken.productId);
+    return { ...res, productId: taken.productId };
+  }
+
+  // ==================== HUMANOID BUILDER ====================
+
+  private buildLowPolyHumanoid(
+    shirtColor: number,
+    hatColor?: number,
+    isVip = false,
+    badge?: { text: string; bg: string; fg: string }
+  ) {
     const mats = this.city.mats;
     const root = new THREE.Group();
     const skinMat = mats.get('aiSkin', 0xfdba74);
     const shirtMat = mats.get(`shirt_${shirtColor}`, shirtColor);
 
-    // Blob shadow
     const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.55, 12), mats.shadowBlob);
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.16;
     root.add(shadow);
 
-    // Legs
     const legGeo = new THREE.BoxGeometry(0.22, 0.6, 0.22);
     const leftLeg = new THREE.Mesh(legGeo, mats.darkRoof);
     leftLeg.position.set(-0.15, 0.45, 0);
@@ -237,7 +405,6 @@ export class AISystem {
     rightLeg.position.set(0.15, 0.45, 0);
     root.add(leftLeg, rightLeg);
 
-    // Torso & Head
     const torso = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.78, 0.38), shirtMat);
     torso.position.y = 1.1;
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), skinMat);
@@ -254,10 +421,17 @@ export class AISystem {
       root.add(cap);
     }
 
+    if (badge) {
+      const mat = this.getBubbleMaterial(badge.text, badge.bg, badge.fg);
+      const tag = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 0.48), mat);
+      tag.position.set(0, 2.75, 0);
+      root.add(tag);
+    }
+
     return { root, leftLeg, rightLeg };
   }
 
-  // ==================== CUSTOMER SPAWNING & QUEUE ====================
+  // ==================== CUSTOMERS ====================
 
   private getQueueFor(counter: CounterZone) {
     return this.customers
@@ -267,7 +441,6 @@ export class AISystem {
 
   private getQueueSlotPos(counter: CounterZone, index: number): THREE.Vector3 {
     if (counter === 'z1') {
-      // Line up neatly along sidewalk in front of Z1 counter
       return new THREE.Vector3(Z1_QUEUE_ANCHOR.x + index * 1.15, 0, Z1_QUEUE_ANCHOR.z + (index > 2 ? 0.8 : 0));
     }
     return new THREE.Vector3(Z2_QUEUE_ANCHOR.x + index * 1.1, 0, Z2_QUEUE_ANCHOR.z);
@@ -282,30 +455,31 @@ export class AISystem {
     if (cafeUnlocked && z2Queue.length < 4 && (z1Queue.length >= 3 || Math.random() > 0.45)) {
       targetCounter = 'z2';
     } else if (z1Queue.length >= 5) {
-      return; // Queue full
+      return;
     }
 
     this.customerSpawnCount++;
     const isVip = this.customerSpawnCount % 6 === 0;
-    const shirtColor = isVip ? CITY_PALETTE.amberGold : CUSTOMER_SHIRTS[this.customerSpawnCount % CUSTOMER_SHIRTS.length];
+    const shirtColor = isVip
+      ? CITY_PALETTE.amberGold
+      : CUSTOMER_SHIRTS[this.customerSpawnCount % CUSTOMER_SHIRTS.length];
     const { root, leftLeg, rightLeg } = this.buildLowPolyHumanoid(shirtColor, undefined, isVip);
 
-    // Spawn from left or right Brew Street sidewalk
     const fromLeft = Math.random() > 0.5;
     root.position.set(fromLeft ? -16 : 16, 0, 9.0);
 
-    const heldCup = this.createCupProp();
-    heldCup.position.set(0.32, 1.08, 0.35);
-    heldCup.visible = false;
-    root.add(heldCup);
+    const heldItem = this.createProductProp('hot_tea');
+    heldItem.position.set(0.32, 1.08, 0.35);
+    heldItem.visible = false;
+    root.add(heldItem);
 
     const cupsNeeded = isVip ? 2 : Math.random() > 0.65 ? 2 : 1;
     const bubbleMat = this.getBubbleMaterial(
-      isVip ? `VIP ${cupsNeeded}x` : `${cupsNeeded}x Tea`,
+      isVip ? `VIP ${cupsNeeded}x` : `${cupsNeeded}x Order`,
       isVip ? '#FEF08A' : '#FFFFFF',
       '#0F172A'
     );
-    const bubbleMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.56), bubbleMat);
+    const bubbleMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 0.54), bubbleMat);
     bubbleMesh.position.set(0, 2.75, 0);
     root.add(bubbleMesh);
 
@@ -317,7 +491,7 @@ export class AISystem {
       root,
       leftLeg,
       rightLeg,
-      heldCup,
+      heldItem,
       bubbleMesh,
       state: 'to_queue',
       counter: targetCounter,
@@ -352,31 +526,32 @@ export class AISystem {
     });
   }
 
-  // Called by PlayerController & AI Server when delivering a cup at a counter
-  public serveFrontCustomer(
+  private deliverToCustomer(
+    front: CustomerAgent,
     counter: CounterZone,
-    baseCupPrice: number
-  ): { targetPos: THREE.Vector3; cashPos: THREE.Vector3; payout: number; isVip: boolean } | null {
-    const front = this.customers.find(
-      (c) => c.counter === counter && c.state === 'queuing' && c.queueIndex === 0
-    );
-    if (!front) return null;
-
+    basePrice: number,
+    productId: CounterProductId
+  ) {
     front.cupsReceived++;
-    front.heldCup.visible = true;
+
+    // Swap held visual so customer carries matching Tea / Iced Tea / Burger
+    front.root.remove(front.heldItem);
+    front.heldItem = this.createProductProp(productId);
+    front.heldItem.position.set(0.32, 1.08, 0.35);
+    front.heldItem.visible = true;
+    front.root.add(front.heldItem);
 
     const remaining = front.cupsNeeded - front.cupsReceived;
-    const payout = front.isVip ? baseCupPrice * 3 : baseCupPrice;
+    const payout = front.isVip ? basePrice * 3 : basePrice;
     const cashPos = counter === 'z1' ? Z1_CASH_DROP.clone() : Z2_CASH_DROP.clone();
     const targetPos = front.root.position.clone().add(new THREE.Vector3(0, 1.2, 0));
 
     if (remaining > 0) {
       front.bubbleMesh.material = this.getBubbleMaterial(
-        front.isVip ? `VIP ${remaining}x` : `${remaining}x Tea`,
+        front.isVip ? `VIP ${remaining}x` : `${remaining}x Left`,
         front.isVip ? '#FEF08A' : '#FFFFFF'
       );
     } else {
-      // Order complete! Find a clean unlocked table or leave happy
       const freeTable = this.findAvailableCleanTable();
       if (freeTable) {
         freeTable.occupiedBy = front.id;
@@ -409,11 +584,10 @@ export class AISystem {
     slot.dirty = true;
     slot.occupiedBy = null;
 
-    // Place empty cup on table + floating red alert
     if (!slot.dirtyCupMesh) {
-      slot.dirtyCupMesh = this.createCupProp(CITY_PALETTE.lockedSlate);
+      slot.dirtyCupMesh = this.createTrashCupProp();
       slot.dirtyCupMesh.position.copy(slot.cupPos);
-      slot.dirtyCupMesh.rotation.z = 0.45; // Tipped empty cup look
+      slot.dirtyCupMesh.rotation.z = 0.45;
       this.city.scene.add(slot.dirtyCupMesh);
     } else {
       slot.dirtyCupMesh.visible = true;
@@ -441,7 +615,7 @@ export class AISystem {
     if (slot.dirtyAlertMesh) slot.dirtyAlertMesh.visible = false;
 
     if (launchToBin) {
-      const mesh = this.createCupProp(CITY_PALETTE.lockedSlate);
+      const mesh = this.createTrashCupProp();
       mesh.position.copy(slot.cupPos);
       this.city.scene.add(mesh);
       this.flyingTrash.push({
@@ -455,7 +629,6 @@ export class AISystem {
     this.emitStaffHud();
   }
 
-  // Called by PlayerController every frame so player can clean dirty tables just by walking near them
   public tryCleanNearbyTable(playerPos: THREE.Vector3, dt: number): boolean {
     const nearDirty = this.tableSlots.find(
       (s) => s.dirty && Math.hypot(playerPos.x - s.cupPos.x, playerPos.z - s.cupPos.z) < 2.2
@@ -469,13 +642,13 @@ export class AISystem {
     if (this.cleanProgress >= 0.3) {
       this.cleanProgress = 0;
       this.clearTableDirty(nearDirty, true);
-      this.callbacks.onSpawnCash(Z1_CASH_DROP, 3); // Tidy tip bonus
+      this.callbacks.onSpawnCash(Z1_CASH_DROP, 3);
       return true;
     }
     return false;
   }
 
-  // ==================== AI STAFF HIRING (HR DESK) ====================
+  // ==================== SMART ROLE-BASED AI STAFF ====================
 
   public getServerCost() {
     return 150 + this.servers.length * 200;
@@ -486,40 +659,77 @@ export class AISystem {
   }
 
   public hireServer(): boolean {
-    if (this.servers.length >= 4) return false;
-    const { root, leftLeg, rightLeg } = this.buildLowPolyHumanoid(0x0284c7, CITY_PALETTE.brewGreen);
-    root.position.set(-2.5 + this.servers.length * 1.1, 0, 3.8);
+    if (this.servers.length >= ROLE_ORDER.length) return false;
+
+    const role = ROLE_ORDER[this.servers.length];
+    const visual = ROLE_BADGES[role];
+    const { root, leftLeg, rightLeg } = this.buildLowPolyHumanoid(visual.shirt, visual.hat, false, {
+      text: visual.text,
+      bg: visual.bg,
+      fg: visual.fg,
+    });
+
+    const cafeOpen = Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked);
+    const assignedCounter: CounterZone = role === 'cashier_z2' && cafeOpen ? 'z2' : 'z1';
+
+    // Distinct non-overlapping posts & deposit offsets per role
+    const postPos =
+      role === 'cashier_z2' && cafeOpen
+        ? new THREE.Vector3(-5.5, 0, -11.3)
+        : new THREE.Vector3(0.0, 0, 4.65);
+
+    const depositOffsetX =
+      role === 'tea_runner' ? -1.4 : role === 'food_runner' ? 1.4 : role === 'cashier_z2' ? -0.7 : 0;
+    const depositPos =
+      assignedCounter === 'z2'
+        ? new THREE.Vector3(-5.5 + depositOffsetX, 0, -11.3)
+        : new THREE.Vector3(depositOffsetX, 0, 4.65);
+
+    root.position.set(-2.5 + this.servers.length * 1.4, 0, 3.6);
 
     const stackAnchor = new THREE.Group();
     stackAnchor.position.set(0, 1.05, 0.55);
     root.add(stackAnchor);
 
+    const isDealer = role === 'cashier_z1' || (role === 'cashier_z2' && cafeOpen);
+
     this.city.scene.add(root);
     this.servers.push({
       id: this.nextId++,
+      role,
+      assignedCounter,
       root,
       leftLeg,
       rightLeg,
       stackAnchor,
-      cups: [],
-      state: 'to_brew',
+      carried: [],
+      state: isDealer ? 'to_post' : 'to_fetch',
+      fetchProduct: 'hot_tea',
+      fetchPos: new THREE.Vector3(-4.0, 0, 3.8),
+      depositPos,
+      postPos,
       timer: 0,
+      emptyWaitTimer: 0,
       walkCycle: 0,
-      speed: 6.2,
-      maxStack: 4,
+      speed: isDealer ? 6.4 : 6.8,
+      maxStack: isDealer ? 3 : 4,
     });
 
-    this.callbacks.onBanner(`HIRED AI SERVER #${this.servers.length}!`);
+    this.callbacks.onBanner(`HIRED ${visual.text} — ${ROLE_LABELS[role].toUpperCase()}!`);
     this.emitStaffHud();
     return true;
   }
 
   public hireCleaner(): boolean {
     if (this.cleaners.length >= 3) return false;
-    const { root, leftLeg, rightLeg } = this.buildLowPolyHumanoid(CITY_PALETTE.amberGold, 0x0f172a);
-    root.position.set(-5.8 + this.cleaners.length * 1.0, 0, 3.8);
+    const { root, leftLeg, rightLeg } = this.buildLowPolyHumanoid(CITY_PALETTE.amberGold, 0x0f172a, false, {
+      text: 'CLEANER',
+      bg: '#F59E0B',
+      fg: '#0F172A',
+    });
+    root.position.set(-5.8 + this.cleaners.length * 1.1, 0, 3.8);
 
-    const heldTrash = this.createCupProp(CITY_PALETTE.lockedSlate);
+    const heldTrash = this.createTrashCupProp();
     heldTrash.position.set(0, 1.05, 0.55);
     heldTrash.visible = false;
     root.add(heldTrash);
@@ -534,7 +744,7 @@ export class AISystem {
       state: 'idle',
       targetTable: null,
       walkCycle: 0,
-      speed: 6.8,
+      speed: 7.0,
     });
 
     this.callbacks.onBanner(`HIRED AI CLEANER #${this.cleaners.length}!`);
@@ -548,16 +758,81 @@ export class AISystem {
     return Math.hypot(playerPos.x - 11, playerPos.z - -10) < 3.0;
   }
 
+  // Checks if the dedicated Cashier (Dealer) is currently at their counter post
+  private isDealerAtCounter(counter: CounterZone): boolean {
+    return this.servers.some(
+      (s) =>
+        (s.role === 'cashier_z1' || s.role === 'cashier_z2') &&
+        s.assignedCounter === counter &&
+        s.state === 'at_post'
+    );
+  }
+
+  // Checks if any other runner is already covering that counter
+  private isAnotherRunnerCovering(counter: CounterZone, excludeId: number): boolean {
+    return this.servers.some(
+      (s) => s.id !== excludeId && s.assignedCounter === counter && s.state === 'covering_counter'
+    );
+  }
+
+  // Picks the right machine & offset for each role so AI servers never stand in the same spot
+  private pickFetchTargetFor(s: ServerStaffAgent): { productId: CounterProductId; pos: THREE.Vector3 } {
+    const icedOpen = Boolean(this.city.entities.get('z2_iced_tea_bar')?.unlocked);
+    const burgerOpen = Boolean(this.city.entities.get('z2_pastry_oven')?.unlocked);
+
+    if (s.role === 'food_runner') {
+      if (burgerOpen && (!icedOpen || Math.random() > 0.45)) {
+        return { productId: 'pastry', pos: new THREE.Vector3(-10.2, 0, -22.0) };
+      }
+      if (icedOpen) {
+        return { productId: 'iced_tea', pos: new THREE.Vector3(-10.2, 0, -14.0) };
+      }
+      // Act 1 fallback: stand on right side of Tea Cart (separate from Tea Runner)
+      return { productId: 'hot_tea', pos: new THREE.Vector3(-2.6, 0, 3.85) };
+    }
+
+    if (s.role === 'cashier_z2') {
+      if (burgerOpen) return { productId: 'pastry', pos: new THREE.Vector3(-10.2, 0, -20.8) };
+      if (icedOpen) return { productId: 'iced_tea', pos: new THREE.Vector3(-10.2, 0, -13.0) };
+      return { productId: 'hot_tea', pos: new THREE.Vector3(-3.3, 0, 4.4) };
+    }
+
+    if (s.role === 'cashier_z1') {
+      // Dealer self-fetch when counter is empty
+      if (icedOpen && Math.random() > 0.55) {
+        return { productId: 'iced_tea', pos: new THREE.Vector3(-10.5, 0, -15.2) };
+      }
+      return { productId: 'hot_tea', pos: new THREE.Vector3(-4.0, 0, 4.35) };
+    }
+
+    // tea_runner default: left side of Tea Cart
+    return { productId: 'hot_tea', pos: new THREE.Vector3(-4.9, 0, 3.85) };
+  }
+
+  private getDepositSpotFor(s: ServerStaffAgent): { counter: CounterZone; pos: THREE.Vector3 } {
+    const cafeOpen = Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked);
+
+    if (s.role === 'cashier_z2' && cafeOpen) {
+      return { counter: 'z2', pos: new THREE.Vector3(-5.5, 0, -11.3) };
+    }
+    if (s.role === 'food_runner' && cafeOpen && this.hasCounterSpace('z2')) {
+      return { counter: 'z2', pos: new THREE.Vector3(-3.9, 0, -11.3) };
+    }
+
+    const offsetX =
+      s.role === 'tea_runner' ? -1.45 : s.role === 'food_runner' ? 1.45 : s.role === 'cashier_z2' ? -0.75 : 0;
+    return { counter: 'z1', pos: new THREE.Vector3(offsetX, 0, 4.65) };
+  }
+
   // ==================== MAIN AI UPDATE LOOP ====================
 
   public update(dt: number) {
     const step = Math.min(dt, 0.05);
 
-    // 1. Spawn new customers steadily
     this.spawnTimer -= step;
     if (this.spawnTimer <= 0) {
       const cafeOpen = Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked);
-      this.spawnTimer = cafeOpen ? 2.1 : 3.2;
+      this.spawnTimer = cafeOpen ? 2.1 : 3.1;
       if (this.customers.length < (cafeOpen ? 16 : 9)) {
         this.spawnCustomer();
       }
@@ -568,7 +843,6 @@ export class AISystem {
     this.updateCleaners(step);
     this.updateFlyingTrash(step);
 
-    // Pulse dirty table alerts
     const bob = Math.sin(performance.now() * 0.006) * 0.12;
     this.tableSlots.forEach((s) => {
       if (s.dirty && s.dirtyAlertMesh) {
@@ -590,7 +864,7 @@ export class AISystem {
     const dz = target.z - root.position.z;
     const dist = Math.hypot(dx, dz);
 
-    if (dist < 0.22) {
+    if (dist < 0.24) {
       leftLeg.rotation.x = THREE.MathUtils.lerp(leftLeg.rotation.x, 0, dt * 10);
       rightLeg.rotation.x = THREE.MathUtils.lerp(rightLeg.rotation.x, 0, dt * 10);
       return { arrived: true, walkCycle };
@@ -599,9 +873,7 @@ export class AISystem {
     const move = Math.min(dist, speed * dt);
     root.position.x += (dx / dist) * move;
     root.position.z += (dz / dist) * move;
-
-    const angle = Math.atan2(dx, dz);
-    root.rotation.y = angle;
+    root.rotation.y = Math.atan2(dx, dz);
 
     const nextCycle = walkCycle + dt * speed * 2.1;
     const swing = Math.sin(nextCycle) * 0.6;
@@ -619,7 +891,7 @@ export class AISystem {
         c.walkCycle = res.walkCycle;
         if (res.arrived) {
           c.state = 'queuing';
-          c.root.rotation.y = Math.PI; // Face North toward counter
+          c.root.rotation.y = Math.PI;
         }
       } else if (c.state === 'to_table') {
         const res = this.moveToward(c.root, c.leftLeg, c.rightLeg, c.targetPos, c.speed, dt, c.walkCycle);
@@ -635,13 +907,10 @@ export class AISystem {
         if (c.drinkTimer <= 0) {
           if (c.assignedTable) {
             this.markTableDirty(c.assignedTable);
-            this.callbacks.onSpawnCash(
-              c.counter === 'z1' ? Z1_CASH_DROP : Z2_CASH_DROP,
-              c.isVip ? 15 : 5
-            );
+            this.callbacks.onSpawnCash(c.counter === 'z1' ? Z1_CASH_DROP : Z2_CASH_DROP, c.isVip ? 15 : 5);
             c.assignedTable = null;
           }
-          c.heldCup.visible = false;
+          c.heldItem.visible = false;
           c.state = 'leaving';
           c.targetPos.set(Math.random() > 0.5 ? 20 : -20, 0, 9.2);
         }
@@ -658,52 +927,204 @@ export class AISystem {
   }
 
   private updateServers(dt: number) {
-    const brewPoint = new THREE.Vector3(-4.0, 0, 3.8);
+    const cafeOpen = Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked);
 
     this.servers.forEach((s) => {
-      if (s.state === 'to_brew') {
-        const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, brewPoint, s.speed, dt, s.walkCycle);
-        s.walkCycle = res.walkCycle;
-        if (res.arrived) {
-          s.state = 'brewing';
-          s.timer = 0;
-        }
-      } else if (s.state === 'brewing') {
-        s.timer += dt;
-        if (s.timer >= 0.48) {
-          s.timer = 0;
-          const cup = this.createCupProp();
-          cup.position.y = s.cups.length * 0.32;
-          s.stackAnchor.add(cup);
-          s.cups.push(cup);
-          if (s.cups.length >= s.maxStack) {
-            s.state = 'to_serve';
+      // Promote Server #4 to dedicated Zone 2 Cashier automatically once Cafe unlocks
+      if (s.role === 'cashier_z2' && cafeOpen && s.assignedCounter !== 'z2') {
+        s.assignedCounter = 'z2';
+        s.postPos.set(-5.5, 0, -11.3);
+        s.state = 'to_post';
+      }
+
+      const isDealer = s.role === 'cashier_z1' || (s.role === 'cashier_z2' && cafeOpen);
+      const hasWaiting = this.customers.some((c) => c.counter === s.assignedCounter && c.state === 'queuing');
+      const counterStock = this.counterStocks[s.assignedCounter].length;
+
+      // ---------- 1. DEALER / CASHIER LOGIC ----------
+      if (isDealer) {
+        if (s.state === 'to_post') {
+          const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, s.postPos, s.speed, dt, s.walkCycle);
+          s.walkCycle = res.walkCycle;
+          if (res.arrived) {
+            s.state = 'at_post';
+            s.root.rotation.y = 0; // Face South toward customers
+            s.timer = 0;
+            s.emptyWaitTimer = 0;
+          }
+        } else if (s.state === 'at_post') {
+          s.root.rotation.y = 0;
+          if (counterStock > 0 && hasWaiting) {
+            s.emptyWaitTimer = 0;
+            s.timer += dt;
+            if (s.timer >= 0.36) {
+              s.timer = 0;
+              const served = this.serveFromCounterStock(s.assignedCounter);
+              if (served) this.callbacks.onSpawnCash(served.cashPos, served.payout);
+            }
+          } else if (counterStock === 0) {
+            // Table/Counter is empty! Wait briefly for any nearby runner, otherwise Dealer fetches stock themselves!
+            const runnerAlmostHere = this.servers.some(
+              (r) =>
+                r.id !== s.id &&
+                r.state === 'to_deposit' &&
+                r.assignedCounter === s.assignedCounter &&
+                r.root.position.distanceTo(s.postPos) < 3.5
+            );
+            if (!runnerAlmostHere) {
+              s.emptyWaitTimer += dt;
+              if (s.emptyWaitTimer >= 0.85) {
+                s.emptyWaitTimer = 0;
+                const target = this.pickFetchTargetFor(s);
+                s.fetchProduct = target.productId;
+                s.fetchPos.copy(target.pos);
+                s.state = 'to_fetch';
+              }
+            }
+          }
+        } else if (s.state === 'to_fetch') {
+          const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, s.fetchPos, s.speed, dt, s.walkCycle);
+          s.walkCycle = res.walkCycle;
+          if (res.arrived) {
+            s.state = 'fetching';
+            s.timer = 0;
+          }
+        } else if (s.state === 'fetching') {
+          s.timer += dt;
+          if (s.timer >= 0.38) {
+            s.timer = 0;
+            const prop = this.createProductProp(s.fetchProduct);
+            prop.position.y = s.carried.length * 0.32;
+            s.stackAnchor.add(prop);
+            s.carried.push({ productId: s.fetchProduct, price: PRODUCT_PRICES[s.fetchProduct], mesh: prop });
+            if (s.carried.length >= s.maxStack) {
+              s.depositPos.copy(s.postPos);
+              s.state = 'to_deposit';
+            }
+          }
+        } else if (s.state === 'to_deposit') {
+          const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, s.postPos, s.speed, dt, s.walkCycle);
+          s.walkCycle = res.walkCycle;
+          if (res.arrived) {
+            s.state = 'depositing';
+            s.timer = 0;
+          }
+        } else if (s.state === 'depositing') {
+          s.timer += dt;
+          if (s.timer >= 0.16) {
+            s.timer = 0;
+            if (s.carried.length > 0 && this.hasCounterSpace(s.assignedCounter)) {
+              const item = s.carried.pop()!;
+              s.stackAnchor.remove(item.mesh);
+              this.placeItemOnCounter(s.assignedCounter, item.productId, item.price);
+            } else {
+              // Back to Cashier selling post immediately!
+              s.state = 'at_post';
+            }
           }
         }
-      } else if (s.state === 'to_serve') {
-        // Choose whichever counter currently has waiting customers
-        const z2Waiting = this.customers.some((c) => c.counter === 'z2' && c.state === 'queuing');
-        const servePos = z2Waiting ? new THREE.Vector3(-5.5, 0, -10.0) : new THREE.Vector3(0.0, 0, 4.5);
-        const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, servePos, s.speed, dt, s.walkCycle);
-        s.walkCycle = res.walkCycle;
-        if (res.arrived) {
-          s.state = 'serving';
-          s.timer = 0;
-        }
-      } else if (s.state === 'serving') {
-        if (s.cups.length === 0) {
-          s.state = 'to_brew';
+        return;
+      }
+
+      // ---------- 2. RUNNER / RESTOCKER AI LOGIC (WITH DEALER-ABSENT COVERAGE) ----------
+      const dealerPresent = this.isDealerAtCounter(s.assignedCounter);
+
+      // If currently covering the counter because Dealer was away:
+      // The INSTANT Dealer returns, drop back to normal restocking job!
+      if (s.state === 'covering_counter') {
+        if (dealerPresent || counterStock === 0 || !hasWaiting) {
+          const nextFetch = this.pickFetchTargetFor(s);
+          s.fetchProduct = nextFetch.productId;
+          s.fetchPos.copy(nextFetch.pos);
+          s.state = s.carried.length > 0 ? 'to_deposit' : 'to_fetch';
           return;
         }
+        const coverSpot = s.assignedCounter === 'z2' ? new THREE.Vector3(-5.5, 0, -11.3) : new THREE.Vector3(0, 0, 4.65);
+        const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, coverSpot, s.speed, dt, s.walkCycle);
+        s.walkCycle = res.walkCycle;
+        if (res.arrived) {
+          s.root.rotation.y = 0;
+          s.timer += dt;
+          if (s.timer >= 0.4) {
+            s.timer = 0;
+            const served = this.serveFromCounterStock(s.assignedCounter);
+            if (served) this.callbacks.onSpawnCash(served.cashPos, served.payout);
+          }
+        }
+        return;
+      }
+
+      // Should this Runner step in to serve while Dealer is absent?
+      if (
+        !dealerPresent &&
+        counterStock > 0 &&
+        hasWaiting &&
+        s.carried.length === 0 &&
+        !this.isAnotherRunnerCovering(s.assignedCounter, s.id)
+      ) {
+        s.state = 'covering_counter';
+        s.timer = 0;
+        return;
+      }
+
+      if (s.state === 'to_fetch') {
+        // Wait smoothly if counter is already completely full
+        if (!this.hasCounterSpace(s.assignedCounter) && s.carried.length === 0) {
+          s.leftLeg.rotation.x = THREE.MathUtils.lerp(s.leftLeg.rotation.x, 0, dt * 8);
+          s.rightLeg.rotation.x = THREE.MathUtils.lerp(s.rightLeg.rotation.x, 0, dt * 8);
+          return;
+        }
+        const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, s.fetchPos, s.speed, dt, s.walkCycle);
+        s.walkCycle = res.walkCycle;
+        if (res.arrived) {
+          s.state = 'fetching';
+          s.timer = 0;
+        }
+      } else if (s.state === 'fetching') {
         s.timer += dt;
         if (s.timer >= 0.42) {
           s.timer = 0;
-          const counter: CounterZone = s.root.position.z < -2 ? 'z2' : 'z1';
-          const served = this.serveFrontCustomer(counter, 5);
-          if (served) {
-            const cup = s.cups.pop();
-            if (cup) s.stackAnchor.remove(cup);
-            this.callbacks.onSpawnCash(served.cashPos, served.payout);
+          const prop = this.createProductProp(s.fetchProduct);
+          prop.position.y = s.carried.length * 0.32;
+          s.stackAnchor.add(prop);
+          s.carried.push({ productId: s.fetchProduct, price: PRODUCT_PRICES[s.fetchProduct], mesh: prop });
+          if (s.carried.length >= s.maxStack) {
+            const dep = this.getDepositSpotFor(s);
+            s.assignedCounter = dep.counter;
+            s.depositPos.copy(dep.pos);
+            s.state = 'to_deposit';
+          }
+        }
+      } else if (s.state === 'to_deposit') {
+        const res = this.moveToward(s.root, s.leftLeg, s.rightLeg, s.depositPos, s.speed, dt, s.walkCycle);
+        s.walkCycle = res.walkCycle;
+        if (res.arrived) {
+          s.state = 'depositing';
+          s.timer = 0;
+        }
+      } else if (s.state === 'depositing') {
+        s.timer += dt;
+        if (s.timer >= 0.16) {
+          s.timer = 0;
+          if (s.carried.length > 0 && this.hasCounterSpace(s.assignedCounter)) {
+            const item = s.carried.pop()!;
+            s.stackAnchor.remove(item.mesh);
+            this.placeItemOnCounter(s.assignedCounter, item.productId, item.price);
+          } else if (s.carried.length === 0) {
+            // If Dealer is still away and customers are waiting, cover the counter immediately!
+            if (
+              !this.isDealerAtCounter(s.assignedCounter) &&
+              this.counterStocks[s.assignedCounter].length > 0 &&
+              hasWaiting &&
+              !this.isAnotherRunnerCovering(s.assignedCounter, s.id)
+            ) {
+              s.state = 'covering_counter';
+            } else {
+              const nextFetch = this.pickFetchTargetFor(s);
+              s.fetchProduct = nextFetch.productId;
+              s.fetchPos.copy(nextFetch.pos);
+              s.state = 'to_fetch';
+            }
           }
         }
       }
@@ -711,9 +1132,9 @@ export class AISystem {
   }
 
   private updateCleaners(dt: number) {
-    const restPos = new THREE.Vector3(-5.8, 0, 4.0);
+    this.cleaners.forEach((cl, idx) => {
+      const restPos = new THREE.Vector3(-6.2 + idx * 1.15, 0, 3.6);
 
-    this.cleaners.forEach((cl) => {
       if (cl.state === 'idle') {
         const dirty = this.tableSlots.find((t) => t.dirty && t.reservedByCleaner === null);
         if (dirty) {
@@ -730,7 +1151,15 @@ export class AISystem {
           cl.state = 'idle';
           return;
         }
-        const res = this.moveToward(cl.root, cl.leftLeg, cl.rightLeg, cl.targetTable.seatPos, cl.speed, dt, cl.walkCycle);
+        const res = this.moveToward(
+          cl.root,
+          cl.leftLeg,
+          cl.rightLeg,
+          cl.targetTable.seatPos,
+          cl.speed,
+          dt,
+          cl.walkCycle
+        );
         cl.walkCycle = res.walkCycle;
         if (res.arrived) {
           this.clearTableDirty(cl.targetTable, false);
@@ -765,7 +1194,22 @@ export class AISystem {
     }
   }
 
+  public getMiniMapActors(): MiniMapActor[] {
+    const out: MiniMapActor[] = [];
+    this.customers.forEach((c) => {
+      out.push({ x: c.root.position.x, z: c.root.position.z, kind: c.isVip ? 'vip' : 'customer' });
+    });
+    this.servers.forEach((s) => {
+      out.push({ x: s.root.position.x, z: s.root.position.z, kind: 'server' });
+    });
+    this.cleaners.forEach((cl) => {
+      out.push({ x: cl.root.position.x, z: cl.root.position.z, kind: 'cleaner' });
+    });
+    return out;
+  }
+
   public getSnapshot(): StaffHudSnapshot {
+    const nextRole = ROLE_ORDER[this.servers.length];
     return {
       servers: this.servers.length,
       cleaners: this.cleaners.length,
@@ -774,12 +1218,15 @@ export class AISystem {
       hrDeskUnlocked: Boolean(this.city.entities.get('z2_hr_desk')?.unlocked),
       dirtyTables: this.tableSlots.filter((t) => t.dirty).length,
       waitingCustomers: this.customers.filter((c) => c.state === 'queuing').length,
+      z1CounterStock: this.counterStocks.z1.length,
+      z2CounterStock: this.counterStocks.z2.length,
+      nextServerRoleLabel: nextRole ? ROLE_LABELS[nextRole] : 'All 4 Roles Hired',
     };
   }
 
   public emitStaffHud() {
     const snap = this.getSnapshot();
-    const hash = `${snap.servers}_${snap.cleaners}_${snap.hrDeskUnlocked}_${snap.dirtyTables}_${snap.waitingCustomers}`;
+    const hash = `${snap.servers}_${snap.cleaners}_${snap.hrDeskUnlocked}_${snap.dirtyTables}_${snap.waitingCustomers}_${snap.z1CounterStock}_${snap.z2CounterStock}`;
     if (hash !== this.lastHudHash) {
       this.lastHudHash = hash;
       this.callbacks.onStaffChange(snap);
@@ -795,6 +1242,11 @@ export class AISystem {
 
     this.cleaners.forEach((cl) => this.city.scene.remove(cl.root));
     this.cleaners.length = 0;
+
+    (['z1', 'z2'] as CounterZone[]).forEach((z) => {
+      this.counterStocks[z].forEach((it) => this.city.scene.remove(it.mesh));
+      this.counterStocks[z].length = 0;
+    });
 
     this.tableSlots.forEach((t) => {
       t.occupiedBy = null;
