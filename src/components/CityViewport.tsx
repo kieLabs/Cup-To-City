@@ -19,6 +19,7 @@ import {
   writeSave,
 } from '@/engine/save/SaveManager';
 import { audio } from '@/engine/audio/AudioManager';
+import { EffectsManager, RushHourSnapshot } from '@/engine/fx/EffectsManager';
 import VirtualJoystick from '@/components/VirtualJoystick';
 import UpgradeModal from '@/components/UpgradeModal';
 
@@ -29,6 +30,7 @@ export default function CityViewport() {
   const cityRef = useRef<CityBuilder | null>(null);
   const playerRef = useRef<PlayerController | null>(null);
   const aiRef = useRef<AISystem | null>(null);
+  const effectsRef = useRef<EffectsManager | null>(null);
   const joystickRef = useRef({ x: 0, z: 0 });
   const modeRef = useRef<CameraMode>('play');
   const hrAutoOpenedRef = useRef(false);
@@ -45,8 +47,15 @@ export default function CityViewport() {
   const [muted, setMuted] = useState(false);
   const [hrOpen, setHrOpen] = useState(false);
   const [upgradesOpen, setUpgradesOpen] = useState(false);
+  const [finaleOpen, setFinaleOpen] = useState(false);
+  const [cityHallOwned, setCityHallOwned] = useState(false);
   const [upgrades, setUpgrades] = useState<UpgradeLevels>({ ...DEFAULT_UPGRADES });
   const [lastSavedText, setLastSavedText] = useState('Not saved yet');
+  const [rush, setRush] = useState<RushHourSnapshot>({
+    active: false,
+    secondsLeft: 0,
+    nextInSeconds: 45,
+  });
   const [hud, setHud] = useState<PlayerHudSnapshot>({
     cash: 50,
     stackCount: 0,
@@ -96,7 +105,10 @@ export default function CityViewport() {
   }, []);
 
   const syncStats = useCallback(() => {
-    if (cityRef.current) setStats(cityRef.current.getOwnershipStats());
+    if (cityRef.current) {
+      setStats(cityRef.current.getOwnershipStats());
+      setCityHallOwned(Boolean(cityRef.current.entities.get('z6_brew_tower_hq')?.unlocked));
+    }
     aiRef.current?.emitStaffHud();
   }, []);
 
@@ -130,19 +142,29 @@ export default function CityViewport() {
     const city = new CityBuilder(scene);
     cityRef.current = city;
 
+    const effects = new EffectsManager(scene, {
+      onRushChange: (snap) => setRush(snap),
+      onBanner: (text) => setBanner(text),
+    });
+    effectsRef.current = effects;
+
     const player = new PlayerController(city, {
       onHudChange: (snapshot) => setHud(snapshot),
       onBanner: (text) => setBanner(text),
-      onEntityUnlocked: () => {
+      onEntityUnlocked: (entityId) => {
         syncStats();
         persistGame();
+        if (entityId === 'z6_brew_tower_hq') {
+          setFinaleOpen(true);
+        }
       },
     });
     playerRef.current = player;
+    player.attachEffects(effects);
 
     const ai = new AISystem(city, {
       onSpawnCash: (pos, amount) => {
-        const boosted = Math.max(1, Math.round(amount * player.cashMultiplier));
+        const boosted = Math.max(1, Math.round(amount * player.getEffectiveCashMultiplier()));
         player.spawnCashBill(pos, boosted);
       },
       onStaffChange: (snapshot) => setStaff(snapshot),
@@ -154,7 +176,7 @@ export default function CityViewport() {
     aiRef.current = ai;
     player.attachAI(ai);
 
-    // Restore Versioned Save on Boot (silent restore, zero audio spam)
+    // Restore Versioned Save on Boot
     const saved = loadSave();
     if (saved) {
       saved.unlockedIds.forEach((id) => {
@@ -288,7 +310,10 @@ export default function CityViewport() {
       camera.position.set(camTargetRef.current.x, 20 * zoomRef.current, camTargetRef.current.z + 18 * zoomRef.current);
       camera.lookAt(camTargetRef.current.x, 0.6, camTargetRef.current.z - 1.5);
 
-      ai.update(dt);
+      // Customers & staff move 1.35x faster during Rush Hour!
+      const aiDt = effects.isRushActive() ? dt * 1.35 : dt;
+      ai.update(aiDt);
+      effects.update(dt);
       city.update(dt);
       renderer.render(scene, camera);
     };
@@ -306,6 +331,7 @@ export default function CityViewport() {
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      effects.dispose();
       city.dispose();
       renderer.dispose();
       container.removeChild(renderer.domElement);
@@ -341,6 +367,13 @@ export default function CityViewport() {
     setUpgrades(nextLevels);
     player.applyUpgradeLevels(nextLevels);
     audio.playUpgradeChime();
+    effectsRef.current?.spawnTextPopup(
+      new THREE.Vector3(player.root.position.x, 3.0, player.root.position.z),
+      `${cfg.name.toUpperCase()} +1!`,
+      '#C084FC',
+      '#3B0764',
+      1.15
+    );
     setBanner(`UPGRADED ${cfg.name.toUpperCase()} TO LV.${currentLv + 1}!`);
     persistGame();
   };
@@ -375,6 +408,17 @@ export default function CityViewport() {
     }
   };
 
+  const handleCelebrateCity = () => {
+    setMode('map');
+    setActiveZone(6);
+    const cam = ZONE_CAMERAS[6];
+    desiredTargetRef.current.set(...cam.target);
+    desiredZoomRef.current = cam.zoom;
+    effectsRef.current?.startFireworksShow(10, new THREE.Vector3(0, 0, -152));
+    audio.playUnlockFanfare(true);
+    setBanner('FIREWORKS OVER BREW CITY!');
+  };
+
   const jumpToZone = (zone: ZoneId) => {
     setMode('map');
     setActiveZone(zone);
@@ -391,8 +435,10 @@ export default function CityViewport() {
     cityRef.current?.resetToActOne();
     playerRef.current?.reset();
     aiRef.current?.reset();
+    effectsRef.current?.reset();
     setHrOpen(false);
     setUpgradesOpen(false);
+    setFinaleOpen(false);
     setMode('play');
     setActiveZone(1);
     setLastSavedText('Reset to fresh save');
@@ -400,7 +446,8 @@ export default function CityViewport() {
     syncStats();
   };
 
-  const boostedPassive = Math.round(stats.passivePerSec * hud.cashMultiplier);
+  const effectiveMult = hud.cashMultiplier * (rush.active ? 2 : 1);
+  const boostedPassive = Math.round(stats.passivePerSec * effectiveMult);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-sky-200 select-none">
@@ -419,9 +466,18 @@ export default function CityViewport() {
           <span className="rounded-lg bg-sky-600 px-2.5 py-0.5 text-xs font-bold">
             QUEUE: {staff.waitingCustomers}
           </span>
-          {hud.cashMultiplier > 1 && (
+          {effectiveMult > 1 && (
             <span className="rounded-lg bg-purple-600 px-2 py-0.5 text-xs font-bold">
-              {hud.cashMultiplier.toFixed(2)}x
+              {effectiveMult.toFixed(2)}x
+            </span>
+          )}
+          {rush.active ? (
+            <span className="animate-pulse rounded-lg bg-amber-400 px-2.5 py-0.5 text-xs font-extrabold text-slate-950 shadow">
+              RUSH 2X: {rush.secondsLeft}s
+            </span>
+          ) : (
+            <span className="hidden rounded-lg bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-amber-300 sm:inline">
+              Rush in {rush.nextInSeconds}s
             </span>
           )}
           {staff.dirtyTables > 0 && (
@@ -429,7 +485,7 @@ export default function CityViewport() {
               MESSY: {staff.dirtyTables}
             </span>
           )}
-          <span className="hidden rounded-lg bg-slate-700 px-2.5 py-0.5 text-xs font-bold md:inline">
+          <span className="hidden rounded-lg bg-slate-700 px-2.5 py-0.5 text-xs font-bold lg:inline">
             CITY: {stats.percent}% {boostedPassive > 0 ? `(+${formatMoney(boostedPassive)}/s)` : ''}
           </span>
         </div>
@@ -470,6 +526,14 @@ export default function CityViewport() {
           >
             {mode === 'play' ? 'City Map' : 'Play Mode'}
           </button>
+          {cityHallOwned && (
+            <button
+              onClick={handleCelebrateCity}
+              className="rounded-xl bg-rose-500 px-3 py-2 text-xs font-bold text-white shadow hover:bg-rose-400"
+            >
+              Fireworks
+            </button>
+          )}
           <button
             onClick={() => {
               playerRef.current?.addCash(500);
@@ -490,7 +554,13 @@ export default function CityViewport() {
 
       {/* Live Milestone & Onboarding Hint */}
       <div className="pointer-events-none absolute top-16 left-1/2 flex -translate-x-1/2 flex-col items-center gap-1 text-center">
-        <div className="rounded-full bg-slate-900/80 px-4 py-1 text-xs font-bold tracking-wide text-amber-300 backdrop-blur">
+        <div
+          className={`rounded-full px-4 py-1 text-xs font-bold tracking-wide backdrop-blur ${
+            rush.active
+              ? 'bg-amber-400 text-slate-950 shadow-lg'
+              : 'bg-slate-900/80 text-amber-300'
+          }`}
+        >
           {banner}
         </div>
         {mode === 'play' && (
@@ -565,8 +635,44 @@ export default function CityViewport() {
         onClose={() => setUpgradesOpen(false)}
       />
 
+      {/* Grand Finale Modal (Triggered on Buying City Hall & Brew Tower HQ) */}
+      {finaleOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-3xl border-2 border-amber-400 bg-slate-900 p-6 text-center text-white shadow-2xl">
+            <div className="mx-auto mb-2 inline-block rounded-full bg-amber-400 px-3 py-1 text-xs font-black tracking-widest text-slate-950">
+              CITY OWNER ACHIEVED
+            </div>
+            <h2 className="text-2xl font-black text-emerald-400">WELCOME TO BREW CITY!</h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-300">
+              You turned a single street tea cart into a city-wide empire. The Golden Cup Monument
+              now shines in City Hall Plaza and the World Map Terminal is open for future cities!
+            </p>
+            <div className="mt-4 rounded-xl bg-slate-800 p-3 text-xs text-sky-300">
+              Next Expansion: <span className="font-bold text-white">City 2 — Neon Harbor (Coming Soon)</span>
+            </div>
+            <div className="mt-5 flex gap-2">
+              <button
+                onClick={() => {
+                  setFinaleOpen(false);
+                  handleCelebrateCity();
+                }}
+                className="flex-1 rounded-xl bg-amber-400 py-2.5 text-xs font-black text-slate-950 hover:bg-amber-300"
+              >
+                Watch Fireworks
+              </button>
+              <button
+                onClick={() => setFinaleOpen(false)}
+                className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-black text-white hover:bg-emerald-500"
+              >
+                Keep Playing
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Virtual Joystick */}
-      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play' && !upgradesOpen} />
+      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play' && !upgradesOpen && !finaleOpen} />
 
       {/* Bottom Act Navigator (Map Mode) */}
       {mode === 'map' && (
