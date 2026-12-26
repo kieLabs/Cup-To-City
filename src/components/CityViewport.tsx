@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { ZONE_CAMERAS, ZoneId } from '@/data/cities/city1-brew-city';
-import { CityBuilder } from '@/engine/city/CityBuilder';
+import { CityBuilder, NextGoalInfo } from '@/engine/city/CityBuilder';
 import { PlayerController, PlayerHudSnapshot } from '@/engine/player/PlayerController';
 import { AISystem, StaffHudSnapshot } from '@/engine/ai/AISystem';
 import {
@@ -22,6 +22,7 @@ import { audio } from '@/engine/audio/AudioManager';
 import { EffectsManager, RushHourSnapshot } from '@/engine/fx/EffectsManager';
 import VirtualJoystick from '@/components/VirtualJoystick';
 import UpgradeModal from '@/components/UpgradeModal';
+import MiniMap, { MiniMapSnapshot } from '@/components/MiniMap';
 
 type CameraMode = 'play' | 'map';
 
@@ -37,6 +38,14 @@ export default function CityViewport() {
   const hqAutoOpenedRef = useRef(false);
   const upgradesRef = useRef<UpgradeLevels>({ ...DEFAULT_UPGRADES });
 
+  // Smooth camera showcase pan to Next Buyable Area
+  const goalPanRef = useRef<{ active: boolean; target: THREE.Vector3; timer: number; zoom: number }>({
+    active: false,
+    target: new THREE.Vector3(),
+    timer: 0,
+    zoom: 1.05,
+  });
+
   const camTargetRef = useRef(new THREE.Vector3(0, 0, 3.6));
   const desiredTargetRef = useRef(new THREE.Vector3(0, 0, 3.6));
   const zoomRef = useRef(0.85);
@@ -45,10 +54,12 @@ export default function CityViewport() {
   const [mode, setMode] = useState<CameraMode>('play');
   const [activeZone, setActiveZone] = useState<ZoneId>(1);
   const [muted, setMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [hrOpen, setHrOpen] = useState(false);
   const [upgradesOpen, setUpgradesOpen] = useState(false);
   const [finaleOpen, setFinaleOpen] = useState(false);
   const [cityHallOwned, setCityHallOwned] = useState(false);
+  const [nextGoal, setNextGoal] = useState<NextGoalInfo | null>(null);
   const [upgrades, setUpgrades] = useState<UpgradeLevels>({ ...DEFAULT_UPGRADES });
   const [lastSavedText, setLastSavedText] = useState('Not saved yet');
   const [rush, setRush] = useState<RushHourSnapshot>({
@@ -61,7 +72,8 @@ export default function CityViewport() {
     stackCount: 0,
     maxStack: 6,
     cashMultiplier: 1.0,
-    hint: 'Move to the Tea Cart to brew fresh cups!',
+    hint: 'Drag anywhere on screen to brew Tea & stock the Counter!',
+    activePad: null,
   });
   const [staff, setStaff] = useState<StaffHudSnapshot>({
     servers: 0,
@@ -71,9 +83,12 @@ export default function CityViewport() {
     hrDeskUnlocked: false,
     dirtyTables: 0,
     waitingCustomers: 0,
+    z1CounterStock: 0,
+    z2CounterStock: 0,
+    nextServerRoleLabel: 'Cashier (Sells at Counter)',
   });
   const [stats, setStats] = useState({ unlocked: 4, total: 35, percent: 11, passivePerSec: 0 });
-  const [banner, setBanner] = useState('BREW EMPIRE — FROM TEA CART TO CITY KING');
+  const [banner, setBanner] = useState('BREW EMPIRE — DRAG ANYWHERE TO PLAY');
 
   const persistGame = useCallback(() => {
     const city = cityRef.current;
@@ -108,8 +123,58 @@ export default function CityViewport() {
     if (cityRef.current) {
       setStats(cityRef.current.getOwnershipStats());
       setCityHallOwned(Boolean(cityRef.current.entities.get('z6_brew_tower_hq')?.unlocked));
+      setNextGoal(cityRef.current.getNextBuyableEntity());
     }
     aiRef.current?.emitStaffHud();
+  }, []);
+
+  const focusNextGoalCamera = useCallback(() => {
+    const city = cityRef.current;
+    if (!city) return;
+    const goal = city.getNextBuyableEntity();
+    setNextGoal(goal);
+    if (!goal) return;
+
+    const paid = playerRef.current?.getPaidForEntity(goal.id) ?? 0;
+    const left = Math.max(0, goal.cost - paid);
+
+    setMode('play');
+    goalPanRef.current = {
+      active: true,
+      target: goal.padWorldPos.clone(),
+      timer: 2.3,
+      zoom: 1.05,
+    };
+    setBanner(
+      paid > 0
+        ? `NEXT BUY: ${goal.label.toUpperCase()} — PAID ${formatMoney(paid)} / LEFT ${formatMoney(left)}`
+        : `NEXT BUY: ${goal.label.toUpperCase()} (${formatMoney(goal.cost)})`
+    );
+  }, []);
+
+  const getMiniMapSnapshot = useCallback((): MiniMapSnapshot | null => {
+    const city = cityRef.current;
+    const player = playerRef.current;
+    const ai = aiRef.current;
+    if (!city || !player || !ai) return null;
+
+    const entities = Array.from(city.entities.values()).map((e) => ({
+      x: e.config.position[0],
+      z: e.config.position[2],
+      w: e.config.size[0],
+      d: e.config.size[2],
+      unlocked: e.unlocked,
+    }));
+
+    const goal = city.getNextBuyableEntity();
+    return {
+      playerX: player.root.position.x,
+      playerZ: player.root.position.z,
+      playerRotY: player.root.rotation.y,
+      entities,
+      actors: ai.getMiniMapActors(),
+      nextGoal: goal ? { x: goal.padWorldPos.x, z: goal.padWorldPos.z } : null,
+    };
   }, []);
 
   useEffect(() => {
@@ -120,11 +185,15 @@ export default function CityViewport() {
   useEffect(() => {
     setMuted(audio.initMuteFromStorage());
     const unlockAudio = () => audio.unlock();
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+
     window.addEventListener('pointerdown', unlockAudio, { passive: true });
     window.addEventListener('keydown', unlockAudio, { passive: true });
+    document.addEventListener('fullscreenchange', onFsChange);
     return () => {
       window.removeEventListener('pointerdown', unlockAudio);
       window.removeEventListener('keydown', unlockAudio);
+      document.removeEventListener('fullscreenchange', onFsChange);
     };
   }, []);
 
@@ -148,6 +217,8 @@ export default function CityViewport() {
     });
     effectsRef.current = effects;
 
+    let panTimeout: number | undefined;
+
     const player = new PlayerController(city, {
       onHudChange: (snapshot) => setHud(snapshot),
       onBanner: (text) => setBanner(text),
@@ -156,6 +227,10 @@ export default function CityViewport() {
         persistGame();
         if (entityId === 'z6_brew_tower_hq') {
           setFinaleOpen(true);
+        } else {
+          // Smoothly pan camera to show the NEXT buyable item/area after confetti pop
+          window.clearTimeout(panTimeout);
+          panTimeout = window.setTimeout(() => focusNextGoalCamera(), 700);
         }
       },
     });
@@ -191,6 +266,7 @@ export default function CityViewport() {
         }
       });
 
+      city.refreshNextGoalBeacon();
       upgradesRef.current = { ...saved.upgrades };
       setUpgrades({ ...saved.upgrades });
       player.restoreProgress(saved.cash, saved.padPaid, saved.upgrades);
@@ -280,7 +356,19 @@ export default function CityViewport() {
 
       if (modeRef.current === 'play') {
         player.update(dt, moveX, moveZ);
-        desiredTargetRef.current.set(player.root.position.x, 0, player.root.position.z);
+
+        // Camera Glide Showcase to Next Buyable Area
+        if (goalPanRef.current.active) {
+          goalPanRef.current.timer -= Math.min(dt, 0.05);
+          desiredTargetRef.current.copy(goalPanRef.current.target);
+          desiredZoomRef.current = goalPanRef.current.zoom;
+          if (goalPanRef.current.timer <= 0) {
+            goalPanRef.current.active = false;
+            desiredZoomRef.current = 0.85;
+          }
+        } else {
+          desiredTargetRef.current.set(player.root.position.x, 0, player.root.position.z);
+        }
 
         const nearHr = ai.isNearHRDesk(player.root.position);
         if (nearHr && !hrAutoOpenedRef.current) {
@@ -298,19 +386,20 @@ export default function CityViewport() {
           hqAutoOpenedRef.current = false;
         }
       } else {
+        goalPanRef.current.active = false;
         player.update(dt, 0, 0);
         const pan = 36 * zoomRef.current * Math.min(dt, 0.05);
         desiredTargetRef.current.x = THREE.MathUtils.clamp(desiredTargetRef.current.x + moveX * pan, -75, 75);
         desiredTargetRef.current.z = THREE.MathUtils.clamp(desiredTargetRef.current.z + moveZ * pan, -170, 22);
       }
 
-      camTargetRef.current.lerp(desiredTargetRef.current, 0.12);
-      zoomRef.current = THREE.MathUtils.lerp(zoomRef.current, desiredZoomRef.current, 0.1);
+      const camLerp = goalPanRef.current.active ? 0.065 : 0.12;
+      camTargetRef.current.lerp(desiredTargetRef.current, camLerp);
+      zoomRef.current = THREE.MathUtils.lerp(zoomRef.current, desiredZoomRef.current, 0.08);
 
       camera.position.set(camTargetRef.current.x, 20 * zoomRef.current, camTargetRef.current.z + 18 * zoomRef.current);
       camera.lookAt(camTargetRef.current.x, 0.6, camTargetRef.current.z - 1.5);
 
-      // Customers & staff move 1.35x faster during Rush Hour!
       const aiDt = effects.isRushActive() ? dt * 1.35 : dt;
       ai.update(aiDt);
       effects.update(dt);
@@ -322,6 +411,7 @@ export default function CityViewport() {
 
     return () => {
       persistGame();
+      window.clearTimeout(panTimeout);
       window.clearInterval(saveTimer);
       cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
@@ -336,7 +426,23 @@ export default function CityViewport() {
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
-  }, [persistGame, syncStats]);
+  }, [focusNextGoalCamera, persistGame, syncStats]);
+
+  const handleToggleFullscreen = async () => {
+    try {
+      const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> };
+      const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> };
+      if (!document.fullscreenElement) {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+      } else {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+      }
+    } catch {
+      setBanner('FULLSCREEN BLOCKED BY BROWSER');
+    }
+  };
 
   const handleToggleMute = () => {
     setMuted(audio.toggleMute());
@@ -389,7 +495,7 @@ export default function CityViewport() {
       persistGame();
     } else {
       audio.playError();
-      setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI SERVER`);
+      setBanner(`NEED $${cost.toLocaleString()} TO HIRE STAFF`);
     }
   };
 
@@ -404,7 +510,7 @@ export default function CityViewport() {
       persistGame();
     } else {
       audio.playError();
-      setBanner(`NEED $${cost.toLocaleString()} TO HIRE AI CLEANER`);
+      setBanner(`NEED $${cost.toLocaleString()} TO HIRE CLEANER`);
     }
   };
 
@@ -432,6 +538,7 @@ export default function CityViewport() {
     clearSave();
     upgradesRef.current = { ...DEFAULT_UPGRADES };
     setUpgrades({ ...DEFAULT_UPGRADES });
+    goalPanRef.current.active = false;
     cityRef.current?.resetToActOne();
     playerRef.current?.reset();
     aiRef.current?.reset();
@@ -448,66 +555,84 @@ export default function CityViewport() {
 
   const effectiveMult = hud.cashMultiplier * (rush.active ? 2 : 1);
   const boostedPassive = Math.round(stats.passivePerSec * effectiveMult);
+  const activePadPct = hud.activePad ? Math.round((hud.activePad.paid / hud.activePad.cost) * 100) : 0;
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-sky-200 select-none">
       <div ref={mountRef} className="h-full w-full" />
 
+      {/* Anywhere Screen Touch/Drag Control (Active in Play Mode behind HUD buttons) */}
+      <VirtualJoystick
+        inputRef={joystickRef}
+        visible={mode === 'play' && !upgradesOpen && !finaleOpen && !hrOpen}
+      />
+
       {/* Top HUD Bar */}
-      <div className="pointer-events-none absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-2xl bg-slate-900/85 px-4 py-2 text-white shadow-lg backdrop-blur">
-          <span className="text-base font-extrabold tracking-wide text-emerald-400">BREW EMPIRE</span>
-          <span className="rounded-lg bg-emerald-600 px-2.5 py-0.5 text-sm font-extrabold">
+      <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 z-20 flex flex-wrap items-center justify-between gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-2xl bg-slate-900/85 px-3 py-1.5 text-white shadow-lg backdrop-blur">
+          <span className="text-sm font-extrabold tracking-wide text-emerald-400 sm:text-base">BREW EMPIRE</span>
+          <span className="rounded-lg bg-emerald-600 px-2 py-0.5 text-xs font-extrabold sm:text-sm">
             {formatMoney(hud.cash)}
           </span>
-          <span className="rounded-lg bg-amber-500 px-2.5 py-0.5 text-xs font-bold text-slate-950">
-            CUPS: {hud.stackCount}/{hud.maxStack}
+          <span className="rounded-lg bg-amber-500 px-2 py-0.5 text-[11px] font-bold text-slate-950">
+            TRAY: {hud.stackCount}/{hud.maxStack}
           </span>
-          <span className="rounded-lg bg-sky-600 px-2.5 py-0.5 text-xs font-bold">
+          <span className="rounded-lg bg-teal-600 px-2 py-0.5 text-[11px] font-bold">
+            TABLE: {staff.z1CounterStock + staff.z2CounterStock}
+          </span>
+          <span className="rounded-lg bg-sky-600 px-2 py-0.5 text-[11px] font-bold">
             QUEUE: {staff.waitingCustomers}
           </span>
-          {effectiveMult > 1 && (
-            <span className="rounded-lg bg-purple-600 px-2 py-0.5 text-xs font-bold">
-              {effectiveMult.toFixed(2)}x
-            </span>
-          )}
           {rush.active ? (
-            <span className="animate-pulse rounded-lg bg-amber-400 px-2.5 py-0.5 text-xs font-extrabold text-slate-950 shadow">
+            <span className="animate-pulse rounded-lg bg-amber-400 px-2 py-0.5 text-[11px] font-extrabold text-slate-950">
               RUSH 2X: {rush.secondsLeft}s
             </span>
           ) : (
-            <span className="hidden rounded-lg bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-amber-300 sm:inline">
-              Rush in {rush.nextInSeconds}s
+            <span className="hidden rounded-lg bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-amber-300 md:inline">
+              Rush {rush.nextInSeconds}s
             </span>
           )}
           {staff.dirtyTables > 0 && (
-            <span className="rounded-lg bg-rose-600 px-2.5 py-0.5 text-xs font-bold">
+            <span className="rounded-lg bg-rose-600 px-2 py-0.5 text-[11px] font-bold">
               MESSY: {staff.dirtyTables}
             </span>
           )}
-          <span className="hidden rounded-lg bg-slate-700 px-2.5 py-0.5 text-xs font-bold lg:inline">
+          <span className="hidden rounded-lg bg-slate-700 px-2 py-0.5 text-[11px] font-bold lg:inline">
             CITY: {stats.percent}% {boostedPassive > 0 ? `(+${formatMoney(boostedPassive)}/s)` : ''}
           </span>
         </div>
 
-        <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+          {nextGoal && (
+            <button
+              onClick={focusNextGoalCamera}
+              className="rounded-xl bg-amber-400 px-2.5 py-1.5 text-xs font-extrabold text-slate-950 shadow hover:bg-amber-300"
+            >
+              Next: {nextGoal.label} ({formatMoney(nextGoal.cost)})
+            </button>
+          )}
+          <button
+            onClick={handleToggleFullscreen}
+            className="rounded-xl bg-slate-900/90 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-slate-800"
+          >
+            {isFullscreen ? 'Exit Full' : 'Fullscreen'}
+          </button>
           <button
             onClick={handleToggleMute}
-            aria-label={muted ? 'Unmute Sound' : 'Mute Sound'}
-            className={`rounded-xl px-3 py-2 text-xs font-bold shadow transition ${
+            className={`rounded-xl px-2.5 py-1.5 text-xs font-bold shadow transition ${
               muted
                 ? 'bg-rose-600 text-white hover:bg-rose-500'
                 : 'bg-slate-900/90 text-emerald-300 hover:bg-slate-800'
             }`}
           >
-            {muted ? 'Muted' : 'Sound ON'}
+            {muted ? 'Muted' : 'Sound'}
           </button>
           <button
             onClick={() => {
               setHrOpen(false);
               setUpgradesOpen((v) => !v);
             }}
-            className="rounded-xl bg-purple-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-purple-500"
+            className="rounded-xl bg-purple-600 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-purple-500"
           >
             Upgrades
           </button>
@@ -516,20 +641,20 @@ export default function CityViewport() {
               setUpgradesOpen(false);
               setHrOpen((v) => !v);
             }}
-            className="rounded-xl bg-sky-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-sky-500"
+            className="rounded-xl bg-sky-600 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-sky-500"
           >
-            Staff HR ({staff.servers + staff.cleaners})
+            Staff ({staff.servers + staff.cleaners})
           </button>
           <button
             onClick={() => setMode(mode === 'play' ? 'map' : 'play')}
-            className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow hover:bg-emerald-500"
+            className="rounded-xl bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-emerald-500"
           >
-            {mode === 'play' ? 'City Map' : 'Play Mode'}
+            {mode === 'play' ? 'Full Map' : 'Play'}
           </button>
           {cityHallOwned && (
             <button
               onClick={handleCelebrateCity}
-              className="rounded-xl bg-rose-500 px-3 py-2 text-xs font-bold text-white shadow hover:bg-rose-400"
+              className="rounded-xl bg-rose-500 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-rose-400"
             >
               Fireworks
             </button>
@@ -539,13 +664,13 @@ export default function CityViewport() {
               playerRef.current?.addCash(500);
               persistGame();
             }}
-            className="rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 shadow hover:bg-amber-400"
+            className="rounded-xl bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 shadow hover:bg-amber-400"
           >
-            +$500 Test
+            +$500
           </button>
           <button
             onClick={handleReset}
-            className="rounded-xl bg-slate-800 px-3 py-2 text-xs font-bold text-slate-200 shadow hover:bg-slate-700"
+            className="rounded-xl bg-slate-800 px-2.5 py-1.5 text-xs font-bold text-slate-200 shadow hover:bg-slate-700"
           >
             Reset
           </button>
@@ -553,7 +678,7 @@ export default function CityViewport() {
       </div>
 
       {/* Live Milestone & Onboarding Hint */}
-      <div className="pointer-events-none absolute top-16 left-1/2 flex -translate-x-1/2 flex-col items-center gap-1 text-center">
+      <div className="pointer-events-none absolute top-16 left-1/2 z-20 flex -translate-x-1/2 flex-col items-center gap-1 text-center">
         <div
           className={`rounded-full px-4 py-1 text-xs font-bold tracking-wide backdrop-blur ${
             rush.active
@@ -564,21 +689,47 @@ export default function CityViewport() {
           {banner}
         </div>
         {mode === 'play' && (
-          <div className="rounded-full bg-white/90 px-3.5 py-0.5 text-xs font-semibold text-slate-800 shadow">
+          <div className="rounded-full bg-white/90 px-3.5 py-0.5 text-[11px] font-semibold text-slate-800 shadow">
             {hud.hint}
           </div>
         )}
       </div>
 
+      {/* Live Pad Investment Tracker Card (Shows exact Paid vs Remaining) */}
+      {mode === 'play' && hud.activePad && (
+        <div className="pointer-events-none fixed bottom-4 left-1/2 z-20 w-72 -translate-x-1/2 rounded-2xl border border-emerald-400/60 bg-slate-900/95 p-3 text-white shadow-2xl backdrop-blur">
+          <div className="flex items-center justify-between text-xs font-extrabold">
+            <span className="truncate text-emerald-400">{hud.activePad.label.toUpperCase()}</span>
+            <span className="text-amber-300">{activePadPct}%</span>
+          </div>
+          <div className="mt-1.5 flex items-center justify-between text-[11px] font-bold">
+            <span className="text-emerald-300">Invested: {formatMoney(hud.activePad.paid)}</span>
+            <span className="text-rose-300">Left: {formatMoney(hud.activePad.remaining)}</span>
+          </div>
+          <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-700">
+            <div
+              style={{ width: `${activePadPct}%` }}
+              className="h-full rounded-full bg-emerald-400 transition-all duration-150"
+            />
+          </div>
+          <div className="mt-1 text-center text-[10px] text-slate-400">
+            Total Price: {formatMoney(hud.activePad.cost)}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Live Mini-Map (Play Mode) */}
+      {mode === 'play' && !upgradesOpen && !finaleOpen && (
+        <MiniMap getSnapshot={getMiniMapSnapshot} onExpandMap={() => setMode('map')} />
+      )}
+
       {/* Staff HR Hiring Modal */}
       {hrOpen && (
-        <div className="absolute top-28 right-4 z-30 w-72 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
+        <div className="fixed top-24 right-4 z-30 w-80 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
           <div className="mb-3 flex items-center justify-between">
             <div>
               <h2 className="text-sm font-extrabold tracking-wide text-emerald-400">HR STAFF DESK</h2>
-              <p className="text-[11px] text-slate-400">
-                {staff.hrDeskUnlocked ? 'Cafe HR Desk Active' : 'Early Hiring Enabled'}
-              </p>
+              <p className="text-[11px] text-slate-400">Each server has a dedicated role</p>
             </div>
             <button
               onClick={() => setHrOpen(false)}
@@ -589,29 +740,29 @@ export default function CityViewport() {
           </div>
 
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between rounded-xl bg-slate-800/90 p-3">
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-800/90 p-3">
               <div>
-                <div className="text-xs font-bold text-white">AI Server ({staff.servers}/4)</div>
-                <div className="text-[11px] text-slate-400">Auto-brews & serves queue</div>
+                <div className="text-xs font-bold text-white">AI Staff ({staff.servers}/4)</div>
+                <div className="text-[11px] text-emerald-300">Next: {staff.nextServerRoleLabel}</div>
               </div>
               <button
                 onClick={handleHireServer}
                 disabled={staff.servers >= 4 || hud.cash < staff.serverCost}
-                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white disabled:bg-slate-700 disabled:text-slate-400"
+                className="shrink-0 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white disabled:bg-slate-700 disabled:text-slate-400"
               >
                 {staff.servers >= 4 ? 'MAX' : `$${staff.serverCost}`}
               </button>
             </div>
 
-            <div className="flex items-center justify-between rounded-xl bg-slate-800/90 p-3">
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-800/90 p-3">
               <div>
                 <div className="text-xs font-bold text-white">AI Cleaner ({staff.cleaners}/3)</div>
-                <div className="text-[11px] text-slate-400">Clears messy cups to bin</div>
+                <div className="text-[11px] text-slate-400">Clears messy cups to trash bin</div>
               </div>
               <button
                 onClick={handleHireCleaner}
                 disabled={staff.cleaners >= 3 || hud.cash < staff.cleanerCost}
-                className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-slate-950 disabled:bg-slate-700 disabled:text-slate-400"
+                className="shrink-0 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-slate-950 disabled:bg-slate-700 disabled:text-slate-400"
               >
                 {staff.cleaners >= 3 ? 'MAX' : `$${staff.cleanerCost}`}
               </button>
@@ -635,7 +786,7 @@ export default function CityViewport() {
         onClose={() => setUpgradesOpen(false)}
       />
 
-      {/* Grand Finale Modal (Triggered on Buying City Hall & Brew Tower HQ) */}
+      {/* Grand Finale Modal */}
       {finaleOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-3xl border-2 border-amber-400 bg-slate-900 p-6 text-center text-white shadow-2xl">
@@ -671,12 +822,9 @@ export default function CityViewport() {
         </div>
       )}
 
-      {/* Virtual Joystick */}
-      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play' && !upgradesOpen && !finaleOpen} />
-
-      {/* Bottom Act Navigator (Map Mode) */}
+      {/* Bottom Act Navigator (Full Map Mode) */}
       {mode === 'map' && (
-        <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 flex-wrap justify-center gap-1.5 rounded-2xl bg-slate-900/85 p-2 shadow-xl backdrop-blur">
+        <div className="fixed bottom-4 left-1/2 z-20 flex -translate-x-1/2 flex-wrap justify-center gap-1.5 rounded-2xl bg-slate-900/85 p-2 shadow-xl backdrop-blur">
           {([1, 2, 3, 4, 5, 6] as ZoneId[]).map((z) => (
             <button
               key={z}
