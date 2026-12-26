@@ -8,6 +8,7 @@ import {
   UpgradeLevels,
 } from '@/engine/save/SaveManager';
 import { audio } from '@/engine/audio/AudioManager';
+import { EffectsManager } from '@/engine/fx/EffectsManager';
 
 export type BrewProductId = 'hot_tea' | 'iced_tea' | 'pastry';
 
@@ -75,7 +76,7 @@ export interface PlayerHudSnapshot {
 export interface PlayerCallbacks {
   onHudChange: (snapshot: PlayerHudSnapshot) => void;
   onBanner: (text: string) => void;
-  onEntityUnlocked: () => void;
+  onEntityUnlocked: (entityId: string) => void;
 }
 
 export class PlayerController {
@@ -89,6 +90,7 @@ export class PlayerController {
   private readonly city: CityBuilder;
   private readonly callbacks: PlayerCallbacks;
   private ai?: AISystem;
+  private effects?: EffectsManager;
 
   // Character limbs & carry anchor
   private readonly leftLeg: THREE.Mesh;
@@ -143,6 +145,14 @@ export class PlayerController {
 
   public attachAI(ai: AISystem) {
     this.ai = ai;
+  }
+
+  public attachEffects(effects: EffectsManager) {
+    this.effects = effects;
+  }
+
+  public getEffectiveCashMultiplier(): number {
+    return this.cashMultiplier * (this.effects?.getCashEventMultiplier() ?? 1);
   }
 
   public applyUpgradeLevels(levels: UpgradeLevels) {
@@ -307,11 +317,20 @@ export class PlayerController {
     this.emitHud();
   }
 
-  private serveTopCupTo(targetWorldPos: THREE.Vector3, cashDropPos: THREE.Vector3, payout: number) {
+  private serveTopCupTo(targetWorldPos: THREE.Vector3, cashDropPos: THREE.Vector3, payout: number, isVip: boolean) {
     const item = this.stack.pop();
     if (!item) return;
 
     audio.playServeSwoosh();
+    if (isVip) {
+      this.effects?.spawnTextPopup(
+        targetWorldPos.clone().add(new THREE.Vector3(0, 1.5, 0)),
+        'VIP 3X!',
+        '#FEF08A',
+        '#92400E',
+        1.2
+      );
+    }
 
     const startWorld = new THREE.Vector3();
     item.mesh.getWorldPosition(startWorld);
@@ -516,8 +535,8 @@ export class PlayerController {
         if (this.ai) {
           const served = this.ai.serveFrontCustomer(counter, topItem.product.price);
           if (served) {
-            const boostedPayout = Math.max(1, Math.round(served.payout * this.cashMultiplier));
-            this.serveTopCupTo(served.targetPos, served.cashPos, boostedPayout);
+            const boostedPayout = Math.max(1, Math.round(served.payout * this.getEffectiveCashMultiplier()));
+            this.serveTopCupTo(served.targetPos, served.cashPos, boostedPayout, served.isVip);
           } else {
             this.setHint('Waiting for customers at the counter...');
             this.emitHud();
@@ -530,6 +549,13 @@ export class PlayerController {
 
     if (this.ai && this.ai.tryCleanNearbyTable(this.root.position, dt)) {
       audio.playCleanPop();
+      this.effects?.spawnTextPopup(
+        new THREE.Vector3(this.root.position.x, 2.8, this.root.position.z),
+        'CLEAN +TIP!',
+        '#7DD3FC',
+        '#0C4A6E',
+        0.95
+      );
       this.setHint('Table cleaned! New customers can sit now.');
       this.emitHud();
     }
@@ -560,7 +586,7 @@ export class PlayerController {
   }
 
   private updateCashMagnet(dt: number) {
-    let collectedAny = false;
+    let collectedSum = 0;
     const playerPos = this.root.position;
 
     for (let i = this.cashBills.length - 1; i >= 0; i--) {
@@ -576,15 +602,20 @@ export class PlayerController {
 
         if (bill.mesh.position.distanceTo(this.tmpVec) < 0.45) {
           this.cash += bill.value;
+          collectedSum += bill.value;
           this.city.scene.remove(bill.mesh);
           this.cashBills.splice(i, 1);
-          collectedAny = true;
           audio.playCashChime();
         }
       }
     }
 
-    if (collectedAny) {
+    if (collectedSum > 0) {
+      this.effects?.spawnCashPopup(
+        new THREE.Vector3(playerPos.x, 2.7, playerPos.z),
+        collectedSum,
+        collectedSum >= 25
+      );
       this.setHint('Step on any glowing BUY pad to expand your empire!');
       this.emitHud();
     }
@@ -614,8 +645,18 @@ export class PlayerController {
             this.city.unlockEntity(ent.id);
             this.padPaid.delete(ent.id);
             audio.playUnlockFanfare(ent.config.zone >= 5);
-            this.callbacks.onBanner(`BUILT: ${ent.config.label.toUpperCase()}!`);
-            this.callbacks.onEntityUnlocked();
+
+            if (ent.id === 'z6_brew_tower_hq') {
+              this.effects?.startFireworksShow(12, new THREE.Vector3(0, 0, -152));
+              this.callbacks.onBanner('YOU OWN THE CITY — WELCOME TO BREW CITY!');
+            } else {
+              if (ent.config.zone >= 5) {
+                this.effects?.launchFireworkAt(ent.root.position);
+              }
+              this.callbacks.onBanner(`BUILT: ${ent.config.label.toUpperCase()}!`);
+            }
+
+            this.callbacks.onEntityUnlocked(ent.id);
             this.setHint(`${ent.config.label} unlocked! Keep growing Brew City.`);
           } else {
             audio.playPadTick();
@@ -635,7 +676,13 @@ export class PlayerController {
       this.passiveTimer = 0;
       const { passivePerSec } = this.city.getOwnershipStats();
       if (passivePerSec > 0) {
-        this.cash += Math.round(passivePerSec * this.cashMultiplier);
+        const earned = Math.round(passivePerSec * this.getEffectiveCashMultiplier());
+        this.cash += earned;
+        this.effects?.spawnCashPopup(
+          new THREE.Vector3(this.root.position.x, 3.1, this.root.position.z),
+          earned,
+          true
+        );
         this.emitHud();
       }
     }
@@ -644,6 +691,11 @@ export class PlayerController {
   public addCash(amount: number) {
     this.cash += amount;
     audio.playCashChime();
+    this.effects?.spawnCashPopup(
+      new THREE.Vector3(this.root.position.x, 2.8, this.root.position.z),
+      amount,
+      true
+    );
     this.emitHud();
   }
 
