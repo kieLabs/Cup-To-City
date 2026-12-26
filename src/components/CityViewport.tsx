@@ -38,7 +38,6 @@ export default function CityViewport() {
   const hqAutoOpenedRef = useRef(false);
   const upgradesRef = useRef<UpgradeLevels>({ ...DEFAULT_UPGRADES });
 
-  // Smooth camera showcase pan to Next Buyable Area
   const goalPanRef = useRef<{ active: boolean; target: THREE.Vector3; timer: number; zoom: number }>({
     active: false,
     target: new THREE.Vector3(),
@@ -77,6 +76,7 @@ export default function CityViewport() {
   });
   const [staff, setStaff] = useState<StaffHudSnapshot>({
     servers: 0,
+    areaWorkers: 0,
     cleaners: 0,
     serverCost: 150,
     cleanerCost: 120,
@@ -125,6 +125,7 @@ export default function CityViewport() {
       setCityHallOwned(Boolean(cityRef.current.entities.get('z6_brew_tower_hq')?.unlocked));
       setNextGoal(cityRef.current.getNextBuyableEntity());
     }
+    aiRef.current?.syncAreaWorkers();
     aiRef.current?.emitStaffHud();
   }, []);
 
@@ -138,11 +139,13 @@ export default function CityViewport() {
     const paid = playerRef.current?.getPaidForEntity(goal.id) ?? 0;
     const left = Math.max(0, goal.cost - paid);
 
+    joystickRef.current.x = 0;
+    joystickRef.current.z = 0;
     setMode('play');
     goalPanRef.current = {
       active: true,
       target: goal.padWorldPos.clone(),
-      timer: 2.3,
+      timer: 2.2,
       zoom: 1.05,
     };
     setBanner(
@@ -179,8 +182,17 @@ export default function CityViewport() {
 
   useEffect(() => {
     modeRef.current = mode;
+    joystickRef.current.x = 0;
+    joystickRef.current.z = 0;
     if (mode === 'play') desiredZoomRef.current = 0.85;
   }, [mode]);
+
+  useEffect(() => {
+    if (hrOpen || upgradesOpen || finaleOpen) {
+      joystickRef.current.x = 0;
+      joystickRef.current.z = 0;
+    }
+  }, [hrOpen, upgradesOpen, finaleOpen]);
 
   useEffect(() => {
     setMuted(audio.initMuteFromStorage());
@@ -228,7 +240,6 @@ export default function CityViewport() {
         if (entityId === 'z6_brew_tower_hq') {
           setFinaleOpen(true);
         } else {
-          // Smoothly pan camera to show the NEXT buyable item/area after confetti pop
           window.clearTimeout(panTimeout);
           panTimeout = window.setTimeout(() => focusNextGoalCamera(), 700);
         }
@@ -274,7 +285,7 @@ export default function CityViewport() {
       for (let i = 0; i < saved.servers; i++) ai.hireServer();
       for (let i = 0; i < saved.cleaners; i++) ai.hireCleaner();
 
-      setBanner('WELCOME BACK TO BREW CITY — PROGRESS RESTORED!');
+      setBanner('WELCOME BACK — PROGRESS RESTORED!');
       const savedTime = new Date(saved.savedAt).toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
@@ -295,6 +306,10 @@ export default function CityViewport() {
 
     const onKeyDown = (e: KeyboardEvent) => keys.add(e.key.toLowerCase());
     const onKeyUp = (e: KeyboardEvent) => keys.delete(e.key.toLowerCase());
+    const onWindowBlur = () => {
+      keys.clear();
+      dragging = false;
+    };
 
     const onPointerDown = (e: PointerEvent) => {
       if (modeRef.current !== 'map') return;
@@ -331,6 +346,7 @@ export default function CityViewport() {
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', onResize);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -357,7 +373,6 @@ export default function CityViewport() {
       if (modeRef.current === 'play') {
         player.update(dt, moveX, moveZ);
 
-        // Camera Glide Showcase to Next Buyable Area
         if (goalPanRef.current.active) {
           goalPanRef.current.timer -= Math.min(dt, 0.05);
           desiredTargetRef.current.copy(goalPanRef.current.target);
@@ -416,6 +431,7 @@ export default function CityViewport() {
       cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('resize', onResize);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('beforeunload', onBeforeUnload);
@@ -555,147 +571,171 @@ export default function CityViewport() {
 
   const effectiveMult = hud.cashMultiplier * (rush.active ? 2 : 1);
   const boostedPassive = Math.round(stats.passivePerSec * effectiveMult);
+  const nextGoalPaid = nextGoal ? playerRef.current?.getPaidForEntity(nextGoal.id) ?? 0 : 0;
+  const nextGoalLeft = nextGoal ? Math.max(0, nextGoal.cost - nextGoalPaid) : 0;
+  const nextGoalPct = nextGoal && nextGoal.cost > 0 ? Math.round((nextGoalPaid / nextGoal.cost) * 100) : 0;
   const activePadPct = hud.activePad ? Math.round((hud.activePad.paid / hud.activePad.cost) * 100) : 0;
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-sky-200 select-none">
       <div ref={mountRef} className="h-full w-full" />
 
-      {/* Anywhere Screen Touch/Drag Control (Active in Play Mode behind HUD buttons) */}
+      {/* Anywhere Screen Drag Movement */}
       <VirtualJoystick
         inputRef={joystickRef}
         visible={mode === 'play' && !upgradesOpen && !finaleOpen && !hrOpen}
       />
 
-      {/* Top HUD Bar */}
-      <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 z-20 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-2xl bg-slate-900/85 px-3 py-1.5 text-white shadow-lg backdrop-blur">
-          <span className="text-sm font-extrabold tracking-wide text-emerald-400 sm:text-base">BREW EMPIRE</span>
-          <span className="rounded-lg bg-emerald-600 px-2 py-0.5 text-xs font-extrabold sm:text-sm">
-            {formatMoney(hud.cash)}
-          </span>
-          <span className="rounded-lg bg-amber-500 px-2 py-0.5 text-[11px] font-bold text-slate-950">
-            TRAY: {hud.stackCount}/{hud.maxStack}
-          </span>
-          <span className="rounded-lg bg-teal-600 px-2 py-0.5 text-[11px] font-bold">
-            TABLE: {staff.z1CounterStock + staff.z2CounterStock}
-          </span>
-          <span className="rounded-lg bg-sky-600 px-2 py-0.5 text-[11px] font-bold">
-            QUEUE: {staff.waitingCustomers}
-          </span>
-          {rush.active ? (
-            <span className="animate-pulse rounded-lg bg-amber-400 px-2 py-0.5 text-[11px] font-extrabold text-slate-950">
-              RUSH 2X: {rush.secondsLeft}s
+      {/* ZERO-OVERLAP TOP HUD STACK */}
+      <div className="pointer-events-none fixed top-0 left-0 right-0 z-20 flex flex-col gap-1.5 p-2">
+        {/* Row 1: Stats Left + Action Buttons Right */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          {/* Stats Pill */}
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-900/90 px-2.5 py-1.5 text-white shadow-lg backdrop-blur">
+            <span className="text-xs font-black tracking-wide text-emerald-400 sm:text-sm">BREW</span>
+            <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-extrabold">
+              {formatMoney(hud.cash)}
             </span>
-          ) : (
-            <span className="hidden rounded-lg bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-amber-300 md:inline">
-              Rush {rush.nextInSeconds}s
+            <span className="rounded-md bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
+              TRAY {hud.stackCount}/{hud.maxStack}
             </span>
-          )}
-          {staff.dirtyTables > 0 && (
-            <span className="rounded-lg bg-rose-600 px-2 py-0.5 text-[11px] font-bold">
-              MESSY: {staff.dirtyTables}
+            <span className="rounded-md bg-teal-600 px-1.5 py-0.5 text-[10px] font-bold">
+              TABLE {staff.z1CounterStock + staff.z2CounterStock}
             </span>
-          )}
-          <span className="hidden rounded-lg bg-slate-700 px-2 py-0.5 text-[11px] font-bold lg:inline">
-            CITY: {stats.percent}% {boostedPassive > 0 ? `(+${formatMoney(boostedPassive)}/s)` : ''}
-          </span>
+            <span className="rounded-md bg-sky-600 px-1.5 py-0.5 text-[10px] font-bold">
+              Q {staff.waitingCustomers}
+            </span>
+            {rush.active && (
+              <span className="animate-pulse rounded-md bg-amber-400 px-1.5 py-0.5 text-[10px] font-black text-slate-950">
+                2X {rush.secondsLeft}s
+              </span>
+            )}
+            {staff.dirtyTables > 0 && (
+              <span className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold">
+                MESS {staff.dirtyTables}
+              </span>
+            )}
+            <span className="hidden rounded-md bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold md:inline">
+              CITY {stats.percent}% {boostedPassive > 0 ? `(+${formatMoney(boostedPassive)}/s)` : ''}
+            </span>
+          </div>
+
+          {/* Action Buttons */}
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1">
+            <button
+              onClick={handleToggleFullscreen}
+              className="rounded-lg bg-slate-900/90 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-slate-800"
+            >
+              {isFullscreen ? 'Exit' : 'Full'}
+            </button>
+            <button
+              onClick={handleToggleMute}
+              className={`rounded-lg px-2 py-1.5 text-[11px] font-bold shadow ${
+                muted ? 'bg-rose-600 text-white' : 'bg-slate-900/90 text-emerald-300'
+              }`}
+            >
+              {muted ? 'Mute' : 'SFX'}
+            </button>
+            <button
+              onClick={() => {
+                setHrOpen(false);
+                setUpgradesOpen((v) => !v);
+              }}
+              className="rounded-lg bg-purple-600 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-purple-500"
+            >
+              Upgrades
+            </button>
+            <button
+              onClick={() => {
+                setUpgradesOpen(false);
+                setHrOpen((v) => !v);
+              }}
+              className="rounded-lg bg-sky-600 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-sky-500"
+            >
+              Staff ({staff.servers + staff.areaWorkers + staff.cleaners})
+            </button>
+            <button
+              onClick={() => setMode(mode === 'play' ? 'map' : 'play')}
+              className="rounded-lg bg-emerald-600 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-emerald-500"
+            >
+              {mode === 'play' ? 'Map' : 'Play'}
+            </button>
+            {cityHallOwned && (
+              <button
+                onClick={handleCelebrateCity}
+                className="rounded-lg bg-rose-500 px-2 py-1.5 text-[11px] font-bold text-white shadow"
+              >
+                FX
+              </button>
+            )}
+            <button
+              onClick={() => {
+                playerRef.current?.addCash(500);
+                persistGame();
+              }}
+              className="rounded-lg bg-amber-500 px-2 py-1.5 text-[11px] font-bold text-slate-950 shadow"
+            >
+              +$500
+            </button>
+            <button
+              onClick={handleReset}
+              className="rounded-lg bg-slate-800 px-2 py-1.5 text-[11px] font-bold text-slate-200 shadow"
+            >
+              Reset
+            </button>
+          </div>
         </div>
 
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+        {/* Row 2: Dedicated NEXT BUY Box + Non-Overlapping Status Line */}
+        <div className="flex flex-wrap items-start justify-between gap-2">
           {nextGoal && (
             <button
               onClick={focusNextGoalCamera}
-              className="rounded-xl bg-amber-400 px-2.5 py-1.5 text-xs font-extrabold text-slate-950 shadow hover:bg-amber-300"
+              className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-amber-400/80 bg-slate-900/90 px-3 py-1.5 text-left text-white shadow-xl backdrop-blur transition hover:bg-slate-800"
             >
-              Next: {nextGoal.label} ({formatMoney(nextGoal.cost)})
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-400 text-sm font-black text-slate-950">
+                &rarr;
+              </div>
+              <div className="min-w-[130px]">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-extrabold tracking-wider text-amber-300">
+                  <span>NEXT BUY • ACT {nextGoal.zone}</span>
+                  <span>{formatMoney(nextGoal.cost)}</span>
+                </div>
+                <div className="truncate text-xs font-extrabold text-white">{nextGoal.label}</div>
+                {nextGoalPaid > 0 && (
+                  <div className="mt-0.5">
+                    <div className="flex justify-between text-[9px] font-bold">
+                      <span className="text-emerald-300">Paid {formatMoney(nextGoalPaid)}</span>
+                      <span className="text-rose-300">Left {formatMoney(nextGoalLeft)}</span>
+                    </div>
+                    <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-slate-700">
+                      <div style={{ width: `${nextGoalPct}%` }} className="h-full bg-emerald-400" />
+                    </div>
+                  </div>
+                )}
+              </div>
             </button>
           )}
-          <button
-            onClick={handleToggleFullscreen}
-            className="rounded-xl bg-slate-900/90 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-slate-800"
-          >
-            {isFullscreen ? 'Exit Full' : 'Fullscreen'}
-          </button>
-          <button
-            onClick={handleToggleMute}
-            className={`rounded-xl px-2.5 py-1.5 text-xs font-bold shadow transition ${
-              muted
-                ? 'bg-rose-600 text-white hover:bg-rose-500'
-                : 'bg-slate-900/90 text-emerald-300 hover:bg-slate-800'
-            }`}
-          >
-            {muted ? 'Muted' : 'Sound'}
-          </button>
-          <button
-            onClick={() => {
-              setHrOpen(false);
-              setUpgradesOpen((v) => !v);
-            }}
-            className="rounded-xl bg-purple-600 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-purple-500"
-          >
-            Upgrades
-          </button>
-          <button
-            onClick={() => {
-              setUpgradesOpen(false);
-              setHrOpen((v) => !v);
-            }}
-            className="rounded-xl bg-sky-600 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-sky-500"
-          >
-            Staff ({staff.servers + staff.cleaners})
-          </button>
-          <button
-            onClick={() => setMode(mode === 'play' ? 'map' : 'play')}
-            className="rounded-xl bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-emerald-500"
-          >
-            {mode === 'play' ? 'Full Map' : 'Play'}
-          </button>
-          {cityHallOwned && (
-            <button
-              onClick={handleCelebrateCity}
-              className="rounded-xl bg-rose-500 px-2.5 py-1.5 text-xs font-bold text-white shadow hover:bg-rose-400"
-            >
-              Fireworks
-            </button>
-          )}
-          <button
-            onClick={() => {
-              playerRef.current?.addCash(500);
-              persistGame();
-            }}
-            className="rounded-xl bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 shadow hover:bg-amber-400"
-          >
-            +$500
-          </button>
-          <button
-            onClick={handleReset}
-            className="rounded-xl bg-slate-800 px-2.5 py-1.5 text-xs font-bold text-slate-200 shadow hover:bg-slate-700"
-          >
-            Reset
-          </button>
-        </div>
-      </div>
 
-      {/* Live Milestone & Onboarding Hint */}
-      <div className="pointer-events-none absolute top-16 left-1/2 z-20 flex -translate-x-1/2 flex-col items-center gap-1 text-center">
-        <div
-          className={`rounded-full px-4 py-1 text-xs font-bold tracking-wide backdrop-blur ${
-            rush.active
-              ? 'bg-amber-400 text-slate-950 shadow-lg'
-              : 'bg-slate-900/80 text-amber-300'
-          }`}
-        >
-          {banner}
-        </div>
-        {mode === 'play' && (
-          <div className="rounded-full bg-white/90 px-3.5 py-0.5 text-[11px] font-semibold text-slate-800 shadow">
-            {hud.hint}
+          {/* Slim Status Banner (flows cleanly in layout, zero overlap) */}
+          <div className="ml-auto flex flex-col items-end gap-0.5">
+            <div
+              className={`rounded-full px-3 py-1 text-[11px] font-bold tracking-wide shadow backdrop-blur ${
+                rush.active ? 'bg-amber-400 text-slate-950' : 'bg-slate-900/80 text-amber-300'
+              }`}
+            >
+              {banner}
+            </div>
+            {mode === 'play' && (
+              <div className="hidden rounded-full bg-white/90 px-2.5 py-0.5 text-[10px] font-semibold text-slate-800 shadow sm:block">
+                {hud.hint}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
 
-      {/* Live Pad Investment Tracker Card (Shows exact Paid vs Remaining) */}
+      {/* Live Pad Investment Tracker Card when standing on any pad */}
       {mode === 'play' && hud.activePad && (
         <div className="pointer-events-none fixed bottom-4 left-1/2 z-20 w-72 -translate-x-1/2 rounded-2xl border border-emerald-400/60 bg-slate-900/95 p-3 text-white shadow-2xl backdrop-blur">
           <div className="flex items-center justify-between text-xs font-extrabold">
@@ -725,11 +765,13 @@ export default function CityViewport() {
 
       {/* Staff HR Hiring Modal */}
       {hrOpen && (
-        <div className="fixed top-24 right-4 z-30 w-80 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
+        <div className="fixed top-28 right-3 z-30 w-80 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
           <div className="mb-3 flex items-center justify-between">
             <div>
               <h2 className="text-sm font-extrabold tracking-wide text-emerald-400">HR STAFF DESK</h2>
-              <p className="text-[11px] text-slate-400">Each server has a dedicated role</p>
+              <p className="text-[11px] text-slate-400">
+                Shop Staff: {staff.servers}/4 &bull; City Area Staff: {staff.areaWorkers}
+              </p>
             </div>
             <button
               onClick={() => setHrOpen(false)}
@@ -742,7 +784,7 @@ export default function CityViewport() {
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-800/90 p-3">
               <div>
-                <div className="text-xs font-bold text-white">AI Staff ({staff.servers}/4)</div>
+                <div className="text-xs font-bold text-white">AI Server ({staff.servers}/4)</div>
                 <div className="text-[11px] text-emerald-300">Next: {staff.nextServerRoleLabel}</div>
               </div>
               <button
@@ -766,6 +808,11 @@ export default function CityViewport() {
               >
                 {staff.cleaners >= 3 ? 'MAX' : `$${staff.cleanerCost}`}
               </button>
+            </div>
+
+            <div className="rounded-xl bg-slate-800/60 p-2.5 text-[11px] text-slate-300">
+              Zone Staff (Delivery Dock, Drive-Thru, Factory, Metro Stand &amp; Mall) auto-deploy in{' '}
+              <span className="font-bold text-white">White Uniform + Red Cap</span> when unlocked.
             </div>
           </div>
         </div>
