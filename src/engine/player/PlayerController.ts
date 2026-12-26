@@ -459,7 +459,6 @@ export class PlayerController {
     const px = this.root.position.x;
     const pz = this.root.position.z;
 
-    // 1. Brew / Pick up from Machines (Hot Tea, Iced Tea, Cafe Burger)
     let activeBrewProduct: BrewProductId | null = null;
     if (Math.hypot(px - -4.0, pz - 3.9) < 2.1 || Math.hypot(px - -4.0, pz - 2.0) < 2.8) {
       activeBrewProduct = 'hot_tea';
@@ -485,7 +484,6 @@ export class PlayerController {
       this.brewTimer = Math.min(this.brewTimer, this.brewInterval * 0.4);
     }
 
-    // 2. Place items onto Serving Counter Table + Serve waiting customers from Counter Stock
     const atZ1Counter = Math.hypot(px - 0, pz - 4.5) < 2.3;
     const atZ2Counter =
       Boolean(this.city.entities.get('z2_cafe_shell')?.unlocked) &&
@@ -494,7 +492,6 @@ export class PlayerController {
     if (atZ1Counter || atZ2Counter) {
       const counter: CounterZone = atZ2Counter ? 'z2' : 'z1';
 
-      // Deposit carried items visibly onto the counter table
       if (this.stack.length > 0 && this.ai?.hasCounterSpace(counter)) {
         this.depositTimer += dt;
         if (this.depositTimer >= 0.14) {
@@ -505,7 +502,6 @@ export class PlayerController {
         this.depositTimer = 0;
       }
 
-      // Serve customers from the items placed on the counter table
       if (this.ai && this.ai.getCounterStockCount(counter) > 0) {
         this.serveTimer += dt;
         if (this.serveTimer >= 0.24) {
@@ -532,7 +528,6 @@ export class PlayerController {
       this.serveTimer = 0;
     }
 
-    // 3. Auto-clean messy tables
     if (this.ai && this.ai.tryCleanNearbyTable(this.root.position, dt)) {
       audio.playCleanPop();
       this.effects?.spawnTextPopup(
@@ -546,7 +541,6 @@ export class PlayerController {
       this.emitHud();
     }
 
-    // 4. Trash Bin Dump
     if (Math.hypot(px - -7.0, pz - 2.0) < 1.5 && this.stack.length > 0) {
       const removed = this.stack.pop();
       if (removed) {
@@ -612,8 +606,8 @@ export class PlayerController {
     let nearestPad: ActivePadProgress | null = null;
     let nearestDist = 3.0;
 
-    this.city.entities.forEach((ent) => {
-      if (ent.unlocked || !ent.padGroup || ent.config.cost <= 0) return;
+    for (const ent of this.city.entities.values()) {
+      if (ent.unlocked || !ent.padGroup || ent.config.cost <= 0) continue;
 
       ent.padGroup.getWorldPosition(this.tmpVec);
       const dist = Math.hypot(this.root.position.x - this.tmpVec.x, this.root.position.z - this.tmpVec.z);
@@ -652,7 +646,7 @@ export class PlayerController {
               this.setHint(`${ent.config.label} unlocked! Check out the next area!`);
               nearestPad = null;
               this.emitHud();
-              return;
+              continue;
             } else {
               audio.playPadTick();
               this.callbacks.onBanner(
@@ -673,7 +667,7 @@ export class PlayerController {
           };
         }
       }
-    });
+    }
 
     const hash = nearestPad ? `${nearestPad.id}_${nearestPad.paid}` : 'none';
     if (hash !== this.lastPadHash) {
