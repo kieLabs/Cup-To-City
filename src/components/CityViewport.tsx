@@ -18,10 +18,31 @@ import {
   UpgradeLevels,
   writeSave,
 } from '@/engine/save/SaveManager';
+import {
+  AreaStaffDef,
+  calculateOfflineEarnings,
+  clearExpansion,
+  createDefaultExpansion,
+  DAILY_MISSIONS,
+  ExpansionDataV1,
+  getAreaStaffCost,
+  getFameMultiplier,
+  getTableLaneCapacity,
+  getTableSpaceCost,
+  getTotalAreaStaffCount,
+  getTotalAreaStaffIncome,
+  loadExpansion,
+  MissionDef,
+  saveExpansion,
+  SCOOTER_COST,
+} from '@/engine/save/EmpireExpansionStore';
 import { audio } from '@/engine/audio/AudioManager';
 import { EffectsManager, RushHourSnapshot } from '@/engine/fx/EffectsManager';
+import { DayNightCycle, DayPhase } from '@/engine/fx/DayNightCycle';
 import VirtualJoystick from '@/components/VirtualJoystick';
 import UpgradeModal from '@/components/UpgradeModal';
+import HQStaffModal from '@/components/HQStaffModal';
+import MissionsModal from '@/components/MissionsModal';
 import MiniMap, { MiniMapSnapshot } from '@/components/MiniMap';
 
 type CameraMode = 'play' | 'map';
@@ -32,11 +53,14 @@ export default function CityViewport() {
   const playerRef = useRef<PlayerController | null>(null);
   const aiRef = useRef<AISystem | null>(null);
   const effectsRef = useRef<EffectsManager | null>(null);
+  const dayNightRef = useRef<DayNightCycle | null>(null);
+
   const joystickRef = useRef({ x: 0, z: 0 });
   const modeRef = useRef<CameraMode>('play');
   const hrAutoOpenedRef = useRef(false);
   const hqAutoOpenedRef = useRef(false);
   const upgradesRef = useRef<UpgradeLevels>({ ...DEFAULT_UPGRADES });
+  const expansionRef = useRef<ExpansionDataV1>(createDefaultExpansion());
 
   const goalPanRef = useRef<{ active: boolean; target: THREE.Vector3; timer: number; zoom: number }>({
     active: false,
@@ -54,13 +78,21 @@ export default function CityViewport() {
   const [activeZone, setActiveZone] = useState<ZoneId>(1);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [hrOpen, setHrOpen] = useState(false);
+  const [dayPhase, setDayPhase] = useState<DayPhase>('Day');
+
+  const [hqStaffOpen, setHqStaffOpen] = useState(false);
   const [upgradesOpen, setUpgradesOpen] = useState(false);
+  const [missionsOpen, setMissionsOpen] = useState(false);
   const [finaleOpen, setFinaleOpen] = useState(false);
+  const [offlineVault, setOfflineVault] = useState<{ secondsAway: number; earned: number } | null>(null);
+
   const [cityHallOwned, setCityHallOwned] = useState(false);
+  const [unlockedSet, setUnlockedSet] = useState<Set<string>>(new Set());
   const [nextGoal, setNextGoal] = useState<NextGoalInfo | null>(null);
   const [upgrades, setUpgrades] = useState<UpgradeLevels>({ ...DEFAULT_UPGRADES });
+  const [expansion, setExpansion] = useState<ExpansionDataV1>(createDefaultExpansion());
   const [lastSavedText, setLastSavedText] = useState('Not saved yet');
+
   const [rush, setRush] = useState<RushHourSnapshot>({
     active: false,
     secondsLeft: 0,
@@ -71,6 +103,7 @@ export default function CityViewport() {
     stackCount: 0,
     maxStack: 6,
     cashMultiplier: 1.0,
+    scooterActive: false,
     hint: 'Drag anywhere on screen to brew Tea & stock the Counter!',
     activePad: null,
   });
@@ -85,10 +118,25 @@ export default function CityViewport() {
     waitingCustomers: 0,
     z1CounterStock: 0,
     z2CounterStock: 0,
+    maxLaneStack: 8,
     nextServerRoleLabel: 'Cashier (Sells at Counter)',
   });
   const [stats, setStats] = useState({ unlocked: 4, total: 35, percent: 11, passivePerSec: 0 });
   const [banner, setBanner] = useState('BREW EMPIRE — DRAG ANYWHERE TO PLAY');
+
+  const updateExpansionState = useCallback((updater: (prev: ExpansionDataV1) => ExpansionDataV1) => {
+    const next = updater(expansionRef.current);
+    expansionRef.current = next;
+    setExpansion(next);
+    saveExpansion(next);
+
+    // Push live expansion parameters into engines
+    aiRef.current?.setMaxStackPerProduct(getTableLaneCapacity(next.tableSpaceLevel));
+    aiRef.current?.syncHiredAreaStaff(next.areaStaff);
+    playerRef.current?.setFameMultiplier(getFameMultiplier(next.prestigeLevel));
+    playerRef.current?.setExtraStaffPassive(getTotalAreaStaffIncome(next.areaStaff));
+    dayNightRef.current?.setTheme(next.activeCity);
+  }, []);
 
   const persistGame = useCallback(() => {
     const city = cityRef.current;
@@ -112,6 +160,7 @@ export default function CityViewport() {
       cleaners: aiSnap.cleaners,
       upgrades: { ...upgradesRef.current },
     });
+    saveExpansion(expansionRef.current);
 
     if (ok) {
       const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -120,14 +169,29 @@ export default function CityViewport() {
   }, []);
 
   const syncStats = useCallback(() => {
-    if (cityRef.current) {
-      setStats(cityRef.current.getOwnershipStats());
-      setCityHallOwned(Boolean(cityRef.current.entities.get('z6_brew_tower_hq')?.unlocked));
-      setNextGoal(cityRef.current.getNextBuyableEntity());
+    const city = cityRef.current;
+    if (city) {
+      const ow = city.getOwnershipStats();
+      setStats(ow);
+      setCityHallOwned(Boolean(city.entities.get('z6_brew_tower_hq')?.unlocked));
+      setNextGoal(city.getNextBuyableEntity());
+
+      const ids = new Set<string>();
+      city.entities.forEach((e) => {
+        if (e.unlocked) ids.add(e.id);
+      });
+      setUnlockedSet(ids);
+
+      if (ow.unlocked > expansionRef.current.missionStats.buildingsUnlocked) {
+        updateExpansionState((prev) => ({
+          ...prev,
+          missionStats: { ...prev.missionStats, buildingsUnlocked: ow.unlocked },
+        }));
+      }
     }
     aiRef.current?.syncAreaWorkers();
     aiRef.current?.emitStaffHud();
-  }, []);
+  }, [updateExpansionState]);
 
   const focusNextGoalCamera = useCallback(() => {
     const city = cityRef.current;
@@ -187,12 +251,13 @@ export default function CityViewport() {
     if (mode === 'play') desiredZoomRef.current = 0.85;
   }, [mode]);
 
+  const anyModalOpen = hqStaffOpen || upgradesOpen || missionsOpen || finaleOpen || Boolean(offlineVault);
   useEffect(() => {
-    if (hrOpen || upgradesOpen || finaleOpen) {
+    if (anyModalOpen) {
       joystickRef.current.x = 0;
       joystickRef.current.z = 0;
     }
-  }, [hrOpen, upgradesOpen, finaleOpen]);
+  }, [anyModalOpen]);
 
   useEffect(() => {
     setMuted(audio.initMuteFromStorage());
@@ -223,6 +288,9 @@ export default function CityViewport() {
     const city = new CityBuilder(scene);
     cityRef.current = city;
 
+    const dayNight = new DayNightCycle(scene, (phase) => setDayPhase(phase));
+    dayNightRef.current = dayNight;
+
     const effects = new EffectsManager(scene, {
       onRushChange: (snap) => setRush(snap),
       onBanner: (text) => setBanner(text),
@@ -234,6 +302,15 @@ export default function CityViewport() {
     const player = new PlayerController(city, {
       onHudChange: (snapshot) => setHud(snapshot),
       onBanner: (text) => setBanner(text),
+      onCashEarned: (amt) => {
+        expansionRef.current = {
+          ...expansionRef.current,
+          missionStats: {
+            ...expansionRef.current.missionStats,
+            cashEarned: expansionRef.current.missionStats.cashEarned + amt,
+          },
+        };
+      },
       onEntityUnlocked: (entityId) => {
         syncStats();
         persistGame();
@@ -258,11 +335,38 @@ export default function CityViewport() {
         setBanner(text);
         if (text.startsWith('VIP')) audio.playVipArrival();
       },
+      onCupServed: () => {
+        expansionRef.current = {
+          ...expansionRef.current,
+          missionStats: {
+            ...expansionRef.current.missionStats,
+            cupsServed: expansionRef.current.missionStats.cupsServed + 1,
+          },
+        };
+      },
+      onTableCleaned: () => {
+        expansionRef.current = {
+          ...expansionRef.current,
+          missionStats: {
+            ...expansionRef.current.missionStats,
+            tablesCleaned: expansionRef.current.missionStats.tablesCleaned + 1,
+          },
+        };
+      },
     });
     aiRef.current = ai;
     player.attachAI(ai);
 
-    // Restore Versioned Save on Boot
+    // Restore Expansion + Core Save on Boot
+    const loadedExp = loadExpansion();
+    expansionRef.current = loadedExp;
+    setExpansion(loadedExp);
+    ai.setMaxStackPerProduct(getTableLaneCapacity(loadedExp.tableSpaceLevel));
+    ai.syncHiredAreaStaff(loadedExp.areaStaff);
+    player.setFameMultiplier(getFameMultiplier(loadedExp.prestigeLevel));
+    player.setExtraStaffPassive(getTotalAreaStaffIncome(loadedExp.areaStaff));
+    dayNight.setTheme(loadedExp.activeCity);
+
     const saved = loadSave();
     if (saved) {
       saved.unlockedIds.forEach((id) => {
@@ -285,7 +389,18 @@ export default function CityViewport() {
       for (let i = 0; i < saved.servers; i++) ai.hireServer();
       for (let i = 0; i < saved.cleaners; i++) ai.hireCleaner();
 
-      setBanner('WELCOME BACK — PROGRESS RESTORED!');
+      // Calculate Offline Earnings Vault
+      const baseRate =
+        city.getOwnershipStats().passivePerSec + getTotalAreaStaffIncome(loadedExp.areaStaff);
+      const totalRate = Math.round(baseRate * player.getEffectiveCashMultiplier());
+      const offline = calculateOfflineEarnings(saved.savedAt, totalRate);
+      if (offline) setOfflineVault(offline);
+
+      setBanner(
+        loadedExp.activeCity === 'neon-harbor'
+          ? 'WELCOME BACK TO CITY 2: NEON HARBOR!'
+          : 'WELCOME BACK TO BREW CITY!'
+      );
       const savedTime = new Date(saved.savedAt).toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
@@ -294,7 +409,10 @@ export default function CityViewport() {
     }
     syncStats();
 
-    const saveTimer = window.setInterval(() => persistGame(), 3000);
+    const saveTimer = window.setInterval(() => {
+      setExpansion({ ...expansionRef.current });
+      persistGame();
+    }, 3000);
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') persistGame();
     };
@@ -304,7 +422,13 @@ export default function CityViewport() {
     let dragging = false;
     let lastPos = { x: 0, y: 0 };
 
-    const onKeyDown = (e: KeyboardEvent) => keys.add(e.key.toLowerCase());
+    const onKeyDown = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      keys.add(k);
+      if (k === 'e' && expansionRef.current.scooterOwned && playerRef.current) {
+        playerRef.current.setScooterActive(!playerRef.current.scooterActive);
+      }
+    };
     const onKeyUp = (e: KeyboardEvent) => keys.delete(e.key.toLowerCase());
     const onWindowBlur = () => {
       keys.clear();
@@ -388,7 +512,7 @@ export default function CityViewport() {
         const nearHr = ai.isNearHRDesk(player.root.position);
         if (nearHr && !hrAutoOpenedRef.current) {
           hrAutoOpenedRef.current = true;
-          setHrOpen(true);
+          setHqStaffOpen(true);
         } else if (!nearHr) {
           hrAutoOpenedRef.current = false;
         }
@@ -396,7 +520,7 @@ export default function CityViewport() {
         const nearHq = player.isNearHQOffice();
         if (nearHq && !hqAutoOpenedRef.current) {
           hqAutoOpenedRef.current = true;
-          setUpgradesOpen(true);
+          setHqStaffOpen(true);
         } else if (!nearHq) {
           hqAutoOpenedRef.current = false;
         }
@@ -418,6 +542,7 @@ export default function CityViewport() {
       const aiDt = effects.isRushActive() ? dt * 1.35 : dt;
       ai.update(aiDt);
       effects.update(dt);
+      dayNight.update(dt);
       city.update(dt);
       renderer.render(scene, camera);
     };
@@ -437,12 +562,15 @@ export default function CityViewport() {
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      dayNight.dispose();
       effects.dispose();
       city.dispose();
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
   }, [focusNextGoalCamera, persistGame, syncStats]);
+
+  // ==================== HANDLERS ====================
 
   const handleToggleFullscreen = async () => {
     try {
@@ -460,17 +588,11 @@ export default function CityViewport() {
     }
   };
 
-  const handleToggleMute = () => {
-    setMuted(audio.toggleMute());
-  };
-
   const handleBuyUpgrade = (id: UpgradeId) => {
     const player = playerRef.current;
     if (!player) return;
-
     const cfg = UPGRADE_LIST.find((u) => u.id === id);
     if (!cfg) return;
-
     const currentLv = upgradesRef.current[id];
     if (currentLv >= cfg.maxLevel) return;
 
@@ -481,37 +603,69 @@ export default function CityViewport() {
       return;
     }
 
-    const nextLevels: UpgradeLevels = {
-      ...upgradesRef.current,
-      [id]: currentLv + 1,
-    };
+    const nextLevels: UpgradeLevels = { ...upgradesRef.current, [id]: currentLv + 1 };
     upgradesRef.current = nextLevels;
     setUpgrades(nextLevels);
     player.applyUpgradeLevels(nextLevels);
     audio.playUpgradeChime();
-    effectsRef.current?.spawnTextPopup(
-      new THREE.Vector3(player.root.position.x, 3.0, player.root.position.z),
-      `${cfg.name.toUpperCase()} +1!`,
-      '#C084FC',
-      '#3B0764',
-      1.15
-    );
     setBanner(`UPGRADED ${cfg.name.toUpperCase()} TO LV.${currentLv + 1}!`);
     persistGame();
   };
 
-  const handleHireServer = () => {
+  const handleBuyTableSpace = () => {
+    const player = playerRef.current;
+    if (!player) return;
+    const lv = expansionRef.current.tableSpaceLevel;
+    if (lv >= 10) return;
+    const cost = getTableSpaceCost(lv);
+    if (!player.spendCash(cost)) {
+      audio.playError();
+      setBanner(`NEED ${formatMoney(cost)} FOR COUNTER TABLE SPACE`);
+      return;
+    }
+    updateExpansionState((prev) => ({ ...prev, tableSpaceLevel: prev.tableSpaceLevel + 1 }));
+    audio.playUpgradeChime();
+    setBanner(`COUNTER SPACE UPGRADED: ${getTableLaneCapacity(lv + 1)} ITEMS PER LANE!`);
+    persistGame();
+  };
+
+  const handleBuyOrToggleScooter = () => {
+    const player = playerRef.current;
+    if (!player) return;
+    if (expansionRef.current.scooterOwned) {
+      player.setScooterActive(!player.scooterActive);
+      audio.playBrewPop(6);
+      setBanner(player.scooterActive ? 'BREW SCOOTER ACTIVE — 2.1X SPEED!' : 'SCOOTER PARKED');
+      return;
+    }
+    if (!player.spendCash(SCOOTER_COST)) {
+      audio.playError();
+      setBanner(`NEED ${formatMoney(SCOOTER_COST)} FOR ELECTRIC SCOOTER`);
+      return;
+    }
+    updateExpansionState((prev) => ({ ...prev, scooterOwned: true }));
+    player.setScooterActive(true);
+    audio.playUnlockFanfare(false);
+    setBanner('ELECTRIC BREW SCOOTER UNLOCKED!');
+    persistGame();
+  };
+
+  const handleHireShopServer = () => {
     const player = playerRef.current;
     const ai = aiRef.current;
     if (!player || !ai) return;
     const cost = ai.getServerCost();
     if (player.spendCash(cost)) {
       ai.hireServer();
+      updateExpansionState((prev) => ({
+        ...prev,
+        missionStats: { ...prev.missionStats, staffHired: prev.missionStats.staffHired + 1 },
+      }));
       audio.playUpgradeChime();
       persistGame();
     } else {
       audio.playError();
-      setBanner(`NEED $${cost.toLocaleString()} TO HIRE STAFF`);
+      setBanner(`NEED ${formatMoney(cost)} TO HIRE STAFF`);
     }
   };
 
@@ -522,23 +676,115 @@ export default function CityViewport() {
     const cost = ai.getCleanerCost();
     if (player.spendCash(cost)) {
       ai.hireCleaner();
+      updateExpansionState((prev) => ({
+        ...prev,
+        missionStats: { ...prev.missionStats, staffHired: prev.missionStats.staffHired + 1 },
+      }));
       audio.playUpgradeChime();
       persistGame();
     } else {
       audio.playError();
-      setBanner(`NEED $${cost.toLocaleString()} TO HIRE CLEANER`);
+      setBanner(`NEED ${formatMoney(cost)} TO HIRE CLEANER`);
     }
   };
 
-  const handleCelebrateCity = () => {
-    setMode('map');
-    setActiveZone(6);
-    const cam = ZONE_CAMERAS[6];
-    desiredTargetRef.current.set(...cam.target);
-    desiredZoomRef.current = cam.zoom;
-    effectsRef.current?.startFireworksShow(10, new THREE.Vector3(0, 0, -152));
+  const handleHireAreaStaff = (def: AreaStaffDef) => {
+    const player = playerRef.current;
+    if (!player) return;
+    const count = expansionRef.current.areaStaff[def.key] ?? 0;
+    if (count >= def.maxCount || !unlockedSet.has(def.requiresEntityId)) return;
+
+    const cost = getAreaStaffCost(def, count);
+    if (!player.spendCash(cost)) {
+      audio.playError();
+      setBanner(`NEED ${formatMoney(cost)} FOR ${def.roleTitle.toUpperCase()}`);
+      return;
+    }
+
+    updateExpansionState((prev) => ({
+      ...prev,
+      areaStaff: { ...prev.areaStaff, [def.key]: count + 1 },
+      missionStats: { ...prev.missionStats, staffHired: prev.missionStats.staffHired + 1 },
+    }));
+    audio.playUpgradeChime();
+    setBanner(`HIRED ${def.roleTitle.toUpperCase()}!`);
+    persistGame();
+  };
+
+  const handleClaimMission = (mission: MissionDef) => {
+    if (expansionRef.current.claimedMissions.includes(mission.id)) return;
+    const val = expansionRef.current.missionStats[mission.statKey] ?? 0;
+    if (val < mission.target) return;
+
+    playerRef.current?.addCash(mission.cashReward);
+    updateExpansionState((prev) => ({
+      ...prev,
+      stars: prev.stars + mission.starReward,
+      claimedMissions: [...prev.claimedMissions, mission.id],
+    }));
+    audio.playUnlockFanfare(false);
+    setBanner(`MISSION COMPLETE: +${formatMoney(mission.cashReward)} & +${mission.starReward}★!`);
+    persistGame();
+  };
+
+  const handlePrestigeCityTwo = () => {
+    const nextPrestige = expansionRef.current.prestigeLevel + 1;
+    const nextCity = expansionRef.current.activeCity === 'brew-city' ? 'neon-harbor' : 'brew-city';
+    const fameMult = getFameMultiplier(nextPrestige);
+
+    clearSave();
+    upgradesRef.current = { ...DEFAULT_UPGRADES };
+    setUpgrades({ ...DEFAULT_UPGRADES });
+    cityRef.current?.resetToActOne();
+    playerRef.current?.reset(250);
+    aiRef.current?.reset();
+
+    updateExpansionState((prev) => ({
+      ...createDefaultExpansion(),
+      stars: prev.stars + 10,
+      prestigeLevel: nextPrestige,
+      activeCity: nextCity,
+      scooterOwned: prev.scooterOwned,
+    }));
+
+    setFinaleOpen(false);
+    setMode('play');
     audio.playUnlockFanfare(true);
-    setBanner('FIREWORKS OVER BREW CITY!');
+    setBanner(
+      `LAUNCHED ${nextCity === 'neon-harbor' ? 'CITY 2: NEON HARBOR' : 'BREW CITY'} — PERMANENT ${fameMult}X FAME!`
+    );
+    syncStats();
+    persistGame();
+  };
+
+  const handleReset = () => {
+    clearSave();
+    clearExpansion();
+    upgradesRef.current = { ...DEFAULT_UPGRADES };
+    setUpgrades({ ...DEFAULT_UPGRADES });
+    const fresh = createDefaultExpansion();
+    expansionRef.current = fresh;
+    setExpansion(fresh);
+    goalPanRef.current.active = false;
+    cityRef.current?.resetToActOne();
+    playerRef.current?.reset(50);
+    playerRef.current?.setFameMultiplier(1);
+    playerRef.current?.setExtraStaffPassive(0);
+    aiRef.current?.reset();
+    aiRef.current?.setMaxStackPerProduct(8);
+    aiRef.current?.syncHiredAreaStaff(fresh.areaStaff);
+    dayNightRef.current?.setTheme('brew-city');
+    effectsRef.current?.reset();
+    setHqStaffOpen(false);
+    setUpgradesOpen(false);
+    setMissionsOpen(false);
+    setFinaleOpen(false);
+    setOfflineVault(null);
+    setMode('play');
+    setActiveZone(1);
+    setLastSavedText('Reset to fresh save');
+    setBanner('RESET TO ACT 1: STREET TEA CART');
+    syncStats();
   };
 
   const jumpToZone = (zone: ZoneId) => {
@@ -550,27 +796,17 @@ export default function CityViewport() {
     setBanner(cam.name.toUpperCase());
   };
 
-  const handleReset = () => {
-    clearSave();
-    upgradesRef.current = { ...DEFAULT_UPGRADES };
-    setUpgrades({ ...DEFAULT_UPGRADES });
-    goalPanRef.current.active = false;
-    cityRef.current?.resetToActOne();
-    playerRef.current?.reset();
-    aiRef.current?.reset();
-    effectsRef.current?.reset();
-    setHrOpen(false);
-    setUpgradesOpen(false);
-    setFinaleOpen(false);
-    setMode('play');
-    setActiveZone(1);
-    setLastSavedText('Reset to fresh save');
-    setBanner('RESET TO ACT 1: STREET TEA CART');
-    syncStats();
-  };
+  const fameMult = getFameMultiplier(expansion.prestigeLevel);
+  const effectiveMult = hud.cashMultiplier * fameMult * (rush.active ? 2 : 1);
+  const totalBasePassive = stats.passivePerSec + getTotalAreaStaffIncome(expansion.areaStaff);
+  const boostedPassive = Math.round(totalBasePassive * effectiveMult);
 
-  const effectiveMult = hud.cashMultiplier * (rush.active ? 2 : 1);
-  const boostedPassive = Math.round(stats.passivePerSec * effectiveMult);
+  const readyMissionCount = DAILY_MISSIONS.filter(
+    (m) =>
+      !expansion.claimedMissions.includes(m.id) &&
+      (expansion.missionStats[m.statKey] ?? 0) >= m.target
+  ).length;
+
   const nextGoalPaid = nextGoal ? playerRef.current?.getPaidForEntity(nextGoal.id) ?? 0 : 0;
   const nextGoalLeft = nextGoal ? Math.max(0, nextGoal.cost - nextGoalPaid) : 0;
   const nextGoalPct = nextGoal && nextGoal.cost > 0 ? Math.round((nextGoalPaid / nextGoal.cost) * 100) : 0;
@@ -581,18 +817,16 @@ export default function CityViewport() {
       <div ref={mountRef} className="h-full w-full" />
 
       {/* Anywhere Screen Drag Movement */}
-      <VirtualJoystick
-        inputRef={joystickRef}
-        visible={mode === 'play' && !upgradesOpen && !finaleOpen && !hrOpen}
-      />
+      <VirtualJoystick inputRef={joystickRef} visible={mode === 'play' && !anyModalOpen} />
 
-      {/* ZERO-OVERLAP TOP HUD STACK */}
+      {/* ZERO-OVERLAP TOP HUD */}
       <div className="pointer-events-none fixed top-0 left-0 right-0 z-20 flex flex-col gap-1.5 p-2">
-        {/* Row 1: Stats Left + Action Buttons Right */}
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           {/* Stats Pill */}
           <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-900/90 px-2.5 py-1.5 text-white shadow-lg backdrop-blur">
-            <span className="text-xs font-black tracking-wide text-emerald-400 sm:text-sm">BREW</span>
+            <span className="text-xs font-black tracking-wide text-emerald-400">
+              {expansion.activeCity === 'neon-harbor' ? 'NEON HARBOR' : 'BREW CITY'}
+            </span>
             <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-extrabold">
               {formatMoney(hud.cash)}
             </span>
@@ -600,11 +834,16 @@ export default function CityViewport() {
               TRAY {hud.stackCount}/{hud.maxStack}
             </span>
             <span className="rounded-md bg-teal-600 px-1.5 py-0.5 text-[10px] font-bold">
-              TABLE {staff.z1CounterStock + staff.z2CounterStock}
+              TABLE {staff.z1CounterStock + staff.z2CounterStock}/{staff.maxLaneStack * 3}
             </span>
             <span className="rounded-md bg-sky-600 px-1.5 py-0.5 text-[10px] font-bold">
               Q {staff.waitingCustomers}
             </span>
+            {fameMult > 1 && (
+              <span className="rounded-md bg-fuchsia-600 px-1.5 py-0.5 text-[10px] font-black">
+                FAME {fameMult}X
+              </span>
+            )}
             {rush.active && (
               <span className="animate-pulse rounded-md bg-amber-400 px-1.5 py-0.5 text-[10px] font-black text-slate-950">
                 2X {rush.secondsLeft}s
@@ -615,7 +854,7 @@ export default function CityViewport() {
                 MESS {staff.dirtyTables}
               </span>
             )}
-            <span className="hidden rounded-md bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold md:inline">
+            <span className="hidden rounded-md bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold lg:inline">
               CITY {stats.percent}% {boostedPassive > 0 ? `(+${formatMoney(boostedPassive)}/s)` : ''}
             </span>
           </div>
@@ -623,13 +862,20 @@ export default function CityViewport() {
           {/* Action Buttons */}
           <div className="pointer-events-auto flex flex-wrap items-center gap-1">
             <button
+              onClick={() => dayNightRef.current?.skipToNextPhase()}
+              className="rounded-lg bg-indigo-900/90 px-2 py-1.5 text-[11px] font-bold text-amber-200 shadow hover:bg-indigo-800"
+              title="Tap to change Time of Day"
+            >
+              {dayPhase}
+            </button>
+            <button
               onClick={handleToggleFullscreen}
               className="rounded-lg bg-slate-900/90 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-slate-800"
             >
               {isFullscreen ? 'Exit' : 'Full'}
             </button>
             <button
-              onClick={handleToggleMute}
+              onClick={() => setMuted(audio.toggleMute())}
               className={`rounded-lg px-2 py-1.5 text-[11px] font-bold shadow ${
                 muted ? 'bg-rose-600 text-white' : 'bg-slate-900/90 text-emerald-300'
               }`}
@@ -638,7 +884,23 @@ export default function CityViewport() {
             </button>
             <button
               onClick={() => {
-                setHrOpen(false);
+                setHqStaffOpen(false);
+                setUpgradesOpen(false);
+                setMissionsOpen((v) => !v);
+              }}
+              className="relative rounded-lg bg-amber-500 px-2 py-1.5 text-[11px] font-extrabold text-slate-950 shadow hover:bg-amber-400"
+            >
+              ★ {expansion.stars}
+              {readyMissionCount > 0 && (
+                <span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-rose-600 text-[9px] font-black text-white">
+                  {readyMissionCount}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => {
+                setHqStaffOpen(false);
+                setMissionsOpen(false);
                 setUpgradesOpen((v) => !v);
               }}
               className="rounded-lg bg-purple-600 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-purple-500"
@@ -648,11 +910,12 @@ export default function CityViewport() {
             <button
               onClick={() => {
                 setUpgradesOpen(false);
-                setHrOpen((v) => !v);
+                setMissionsOpen(false);
+                setHqStaffOpen((v) => !v);
               }}
               className="rounded-lg bg-sky-600 px-2 py-1.5 text-[11px] font-bold text-white shadow hover:bg-sky-500"
             >
-              Staff ({staff.servers + staff.areaWorkers + staff.cleaners})
+              HQ Staff ({staff.servers + getTotalAreaStaffCount(expansion.areaStaff) + staff.cleaners})
             </button>
             <button
               onClick={() => setMode(mode === 'play' ? 'map' : 'play')}
@@ -662,10 +925,10 @@ export default function CityViewport() {
             </button>
             {cityHallOwned && (
               <button
-                onClick={handleCelebrateCity}
-                className="rounded-lg bg-rose-500 px-2 py-1.5 text-[11px] font-bold text-white shadow"
+                onClick={() => setFinaleOpen(true)}
+                className="rounded-lg bg-fuchsia-600 px-2 py-1.5 text-[11px] font-extrabold text-white shadow hover:bg-fuchsia-500"
               >
-                FX
+                City 2
               </button>
             )}
             <button
@@ -673,7 +936,7 @@ export default function CityViewport() {
                 playerRef.current?.addCash(500);
                 persistGame();
               }}
-              className="rounded-lg bg-amber-500 px-2 py-1.5 text-[11px] font-bold text-slate-950 shadow"
+              className="rounded-lg bg-amber-400 px-2 py-1.5 text-[11px] font-bold text-slate-950 shadow"
             >
               +$500
             </button>
@@ -691,7 +954,7 @@ export default function CityViewport() {
           {nextGoal && (
             <button
               onClick={focusNextGoalCamera}
-              className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-amber-400/80 bg-slate-900/90 px-3 py-1.5 text-left text-white shadow-xl backdrop-blur transition hover:bg-slate-800"
+              className="pointer-events-auto flex items-center gap-2 rounded-xl border border-amber-400/80 bg-slate-900/90 px-2.5 py-1.5 text-left text-white shadow-xl backdrop-blur transition hover:bg-slate-800"
             >
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-400 text-sm font-black text-slate-950">
                 &rarr;
@@ -717,7 +980,6 @@ export default function CityViewport() {
             </button>
           )}
 
-          {/* Slim Status Banner (flows cleanly in layout, zero overlap) */}
           <div className="ml-auto flex flex-col items-end gap-0.5">
             <div
               className={`rounded-full px-3 py-1 text-[11px] font-bold tracking-wide shadow backdrop-blur ${
@@ -735,7 +997,27 @@ export default function CityViewport() {
         </div>
       </div>
 
-      {/* Live Pad Investment Tracker Card when standing on any pad */}
+      {/* Quick Scooter Ride Toggle Button (Bottom-Left) */}
+      {mode === 'play' && !anyModalOpen && (
+        <button
+          onClick={handleBuyOrToggleScooter}
+          className={`fixed bottom-3 left-3 z-20 rounded-2xl border-2 px-3.5 py-2 text-xs font-extrabold shadow-xl transition ${
+            expansion.scooterOwned
+              ? hud.scooterActive
+                ? 'border-amber-300 bg-amber-400 text-slate-950'
+                : 'border-white/50 bg-slate-900/85 text-amber-300'
+              : 'border-white/30 bg-slate-900/75 text-slate-200'
+          }`}
+        >
+          {expansion.scooterOwned
+            ? hud.scooterActive
+              ? 'Scooter: ON (2.1x)'
+              : 'Ride Scooter [E]'
+            : `Buy Scooter (${formatMoney(SCOOTER_COST)})`}
+        </button>
+      )}
+
+      {/* Live Pad Investment Tracker Card */}
       {mode === 'play' && hud.activePad && (
         <div className="pointer-events-none fixed bottom-4 left-1/2 z-20 w-72 -translate-x-1/2 rounded-2xl border border-emerald-400/60 bg-slate-900/95 p-3 text-white shadow-2xl backdrop-blur">
           <div className="flex items-center justify-between text-xs font-extrabold">
@@ -758,73 +1040,38 @@ export default function CityViewport() {
         </div>
       )}
 
-      {/* Compact Live Mini-Map (Play Mode) */}
-      {mode === 'play' && !upgradesOpen && !finaleOpen && (
+      {/* Compact Live Mini-Map */}
+      {mode === 'play' && !anyModalOpen && (
         <MiniMap getSnapshot={getMiniMapSnapshot} onExpandMap={() => setMode('map')} />
       )}
 
-      {/* Staff HR Hiring Modal */}
-      {hrOpen && (
-        <div className="fixed top-28 right-3 z-30 w-80 rounded-2xl border border-slate-700 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-extrabold tracking-wide text-emerald-400">HR STAFF DESK</h2>
-              <p className="text-[11px] text-slate-400">
-                Shop Staff: {staff.servers}/4 &bull; City Area Staff: {staff.areaWorkers}
-              </p>
-            </div>
-            <button
-              onClick={() => setHrOpen(false)}
-              className="rounded-lg bg-slate-800 px-2 py-1 text-xs font-bold text-slate-300 hover:bg-slate-700"
-            >
-              Close
-            </button>
-          </div>
+      {/* Brew HQ Global Staff & HR Modal */}
+      <HQStaffModal
+        open={hqStaffOpen}
+        cash={hud.cash}
+        staff={staff}
+        areaStaff={expansion.areaStaff}
+        unlockedIds={unlockedSet}
+        cityPassivePerSec={stats.passivePerSec}
+        effectiveMultiplier={effectiveMult}
+        onHireShopServer={handleHireShopServer}
+        onHireCleaner={handleHireCleaner}
+        onHireAreaStaff={handleHireAreaStaff}
+        onClose={() => setHqStaffOpen(false)}
+      />
 
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-800/90 p-3">
-              <div>
-                <div className="text-xs font-bold text-white">AI Server ({staff.servers}/4)</div>
-                <div className="text-[11px] text-emerald-300">Next: {staff.nextServerRoleLabel}</div>
-              </div>
-              <button
-                onClick={handleHireServer}
-                disabled={staff.servers >= 4 || hud.cash < staff.serverCost}
-                className="shrink-0 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white disabled:bg-slate-700 disabled:text-slate-400"
-              >
-                {staff.servers >= 4 ? 'MAX' : `$${staff.serverCost}`}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-800/90 p-3">
-              <div>
-                <div className="text-xs font-bold text-white">AI Cleaner ({staff.cleaners}/3)</div>
-                <div className="text-[11px] text-slate-400">Clears messy cups to trash bin</div>
-              </div>
-              <button
-                onClick={handleHireCleaner}
-                disabled={staff.cleaners >= 3 || hud.cash < staff.cleanerCost}
-                className="shrink-0 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-slate-950 disabled:bg-slate-700 disabled:text-slate-400"
-              >
-                {staff.cleaners >= 3 ? 'MAX' : `$${staff.cleanerCost}`}
-              </button>
-            </div>
-
-            <div className="rounded-xl bg-slate-800/60 p-2.5 text-[11px] text-slate-300">
-              Zone Staff (Delivery Dock, Drive-Thru, Factory, Metro Stand &amp; Mall) auto-deploy in{' '}
-              <span className="font-bold text-white">White Uniform + Red Cap</span> when unlocked.
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Player Upgrades Modal */}
+      {/* Player & Table Upgrades Modal */}
       <UpgradeModal
         open={upgradesOpen}
         cash={hud.cash}
         levels={upgrades}
+        tableSpaceLevel={expansion.tableSpaceLevel}
+        scooterOwned={expansion.scooterOwned}
+        scooterActive={hud.scooterActive}
         lastSavedText={lastSavedText}
         onBuyUpgrade={handleBuyUpgrade}
+        onBuyTableSpace={handleBuyTableSpace}
+        onBuyOrToggleScooter={handleBuyOrToggleScooter}
         onSaveNow={() => {
           persistGame();
           audio.playUpgradeChime();
@@ -833,37 +1080,99 @@ export default function CityViewport() {
         onClose={() => setUpgradesOpen(false)}
       />
 
-      {/* Grand Finale Modal */}
+      {/* Daily Missions Modal */}
+      <MissionsModal
+        open={missionsOpen}
+        stats={expansion.missionStats}
+        claimedIds={expansion.claimedMissions}
+        stars={expansion.stars}
+        onClaim={handleClaimMission}
+        onClose={() => setMissionsOpen(false)}
+      />
+
+      {/* Offline Earnings Welcome-Back Vault Modal */}
+      {offlineVault && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-3xl border-2 border-emerald-400 bg-slate-900 p-6 text-center text-white shadow-2xl">
+            <div className="mx-auto mb-2 inline-block rounded-full bg-emerald-500 px-3 py-1 text-xs font-black text-slate-950">
+              OFFLINE VAULT
+            </div>
+            <h2 className="text-xl font-black text-white">WELCOME BACK, BOSS!</h2>
+            <p className="mt-1 text-xs text-slate-300">
+              Your Brew HQ &amp; city staff kept working for{' '}
+              <span className="font-bold text-amber-300">
+                {Math.max(1, Math.round(offlineVault.secondsAway / 60))} min
+              </span>{' '}
+              while you were away.
+            </p>
+            <div className="my-4 rounded-2xl bg-slate-800 py-3 text-3xl font-black text-emerald-400">
+              +{formatMoney(offlineVault.earned)}
+            </div>
+            <button
+              onClick={() => {
+                playerRef.current?.addCash(offlineVault.earned);
+                audio.playUnlockFanfare(false);
+                setOfflineVault(null);
+                persistGame();
+              }}
+              className="w-full rounded-xl bg-emerald-500 py-3 text-sm font-black text-slate-950 shadow hover:bg-emerald-400"
+            >
+              COLLECT EARNINGS
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Grand Finale & Prestige City 2 (Neon Harbor) Modal */}
       {finaleOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-3xl border-2 border-amber-400 bg-slate-900 p-6 text-center text-white shadow-2xl">
             <div className="mx-auto mb-2 inline-block rounded-full bg-amber-400 px-3 py-1 text-xs font-black tracking-widest text-slate-950">
               CITY OWNER ACHIEVED
             </div>
-            <h2 className="text-2xl font-black text-emerald-400">WELCOME TO BREW CITY!</h2>
+            <h2 className="text-2xl font-black text-emerald-400">
+              {expansion.activeCity === 'neon-harbor' ? 'NEON HARBOR CONQUERED!' : 'WELCOME TO BREW CITY!'}
+            </h2>
             <p className="mt-2 text-xs leading-relaxed text-slate-300">
-              You turned a single street tea cart into a city-wide empire. The Golden Cup Monument
-              now shines in City Hall Plaza and the World Map Terminal is open for future cities!
+              Launch your empire into{' '}
+              <span className="font-bold text-sky-300">
+                {expansion.activeCity === 'neon-harbor' ? 'Brew City Prestige+' : 'City 2: Neon Harbor'}
+              </span>{' '}
+              with a permanent{' '}
+              <span className="font-black text-amber-300">
+                {getFameMultiplier(expansion.prestigeLevel + 1)}x Brand Fame Multiplier
+              </span>{' '}
+              + 10 Achievement Stars!
             </p>
-            <div className="mt-4 rounded-xl bg-slate-800 p-3 text-xs text-sky-300">
-              Next Expansion: <span className="font-bold text-white">City 2 — Neon Harbor (Coming Soon)</span>
-            </div>
-            <div className="mt-5 flex gap-2">
+            <div className="mt-5 flex flex-col gap-2">
               <button
-                onClick={() => {
-                  setFinaleOpen(false);
-                  handleCelebrateCity();
-                }}
-                className="flex-1 rounded-xl bg-amber-400 py-2.5 text-xs font-black text-slate-950 hover:bg-amber-300"
+                onClick={handlePrestigeCityTwo}
+                className="w-full rounded-xl bg-fuchsia-600 py-2.5 text-xs font-black text-white shadow hover:bg-fuchsia-500"
               >
-                Watch Fireworks
+                Prestige &rarr; Launch City 2 ({getFameMultiplier(expansion.prestigeLevel + 1)}x Fame)
               </button>
-              <button
-                onClick={() => setFinaleOpen(false)}
-                className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-black text-white hover:bg-emerald-500"
-              >
-                Keep Playing
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => {
+                    setFinaleOpen(false);
+                    setMode('map');
+                    setActiveZone(6);
+                    desiredTargetRef.current.set(...ZONE_CAMERAS[6].target);
+                    desiredZoomRef.current = ZONE_CAMERAS[6].zoom;
+                    effectsRef.current?.startFireworksShow(10, new THREE.Vector3(0, 0, -152));
+                    audio.playUnlockFanfare(true);
+                  }}
+                  className="flex-1 rounded-xl bg-amber-400 py-2.5 text-xs font-black text-slate-950 hover:bg-amber-300"
+                >
+                  Fireworks
+                </button>
+                <button
+                  onClick={() => setFinaleOpen(false)}
+                  className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-black text-white hover:bg-emerald-500"
+                >
+                  Keep Playing
+                </button>
+              </div>
             </div>
           </div>
         </div>
