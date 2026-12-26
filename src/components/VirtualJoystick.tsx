@@ -7,19 +7,20 @@ interface VirtualJoystickProps {
   visible?: boolean;
 }
 
-const MAX_RADIUS = 44;
+const MAX_RADIUS = 52;
 
 export default function VirtualJoystick({ inputRef, visible = true }: VirtualJoystickProps) {
-  const [active, setActive] = useState(false);
+  const [origin, setOrigin] = useState<{ x: number; y: number } | null>(null);
   const [knob, setKnob] = useState({ x: 0, y: 0 });
-  const centerRef = useRef({ x: 0, y: 0 });
+  const originRef = useRef<{ x: number; y: number } | null>(null);
   const pointerIdRef = useRef<number | null>(null);
 
   if (!visible) return null;
 
   const updateVector = (clientX: number, clientY: number) => {
-    const dx = clientX - centerRef.current.x;
-    const dy = clientY - centerRef.current.y;
+    if (!originRef.current) return;
+    const dx = clientX - originRef.current.x;
+    const dy = clientY - originRef.current.y;
     const dist = Math.hypot(dx, dy);
     const clampedDist = Math.min(dist, MAX_RADIUS);
     const angle = Math.atan2(dy, dx);
@@ -33,31 +34,28 @@ export default function VirtualJoystick({ inputRef, visible = true }: VirtualJoy
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
+    if (pointerIdRef.current !== null) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     pointerIdRef.current = e.pointerId;
 
-    const rect = e.currentTarget.getBoundingClientRect();
-    centerRef.current = {
-      x: rect.left + rect.width / 2,
-      y: rect.top + rect.height / 2,
-    };
-
-    setActive(true);
-    updateVector(e.clientX, e.clientY);
+    const pos = { x: e.clientX, y: e.clientY };
+    originRef.current = pos;
+    setOrigin(pos);
+    setKnob({ x: 0, y: 0 });
+    inputRef.current.x = 0;
+    inputRef.current.z = 0;
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (pointerIdRef.current !== e.pointerId) return;
-    e.stopPropagation();
     updateVector(e.clientX, e.clientY);
   };
 
-  const resetJoystick = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleRelease = (e: React.PointerEvent<HTMLDivElement>) => {
     if (pointerIdRef.current !== e.pointerId) return;
-    e.stopPropagation();
     pointerIdRef.current = null;
-    setActive(false);
+    originRef.current = null;
+    setOrigin(null);
     setKnob({ x: 0, y: 0 });
     inputRef.current.x = 0;
     inputRef.current.z = 0;
@@ -67,21 +65,27 @@ export default function VirtualJoystick({ inputRef, visible = true }: VirtualJoy
     <div
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
-      onPointerUp={resetJoystick}
-      onPointerCancel={resetJoystick}
-      className="fixed bottom-16 left-6 z-20 flex h-32 w-32 touch-none items-center justify-center rounded-full border-2 border-white/40 bg-slate-900/35 shadow-xl backdrop-blur-sm md:bottom-20 md:left-8"
-      aria-label="Movement Joystick"
+      onPointerUp={handleRelease}
+      onPointerCancel={handleRelease}
+      className="fixed inset-0 z-10 touch-none"
+      aria-label="Drag anywhere to move"
     >
-      {/* Subtle direction guides */}
-      <div className="pointer-events-none h-16 w-16 rounded-full border border-dashed border-white/25" />
-
-      {/* Movable thumb knob */}
-      <div
-        style={{ transform: `translate3d(${knob.x}px, ${knob.y}px, 0)` }}
-        className={`pointer-events-none absolute h-14 w-14 rounded-full border-2 border-white shadow-lg transition-colors ${
-          active ? 'bg-emerald-400' : 'bg-emerald-500/85'
-        }`}
-      />
+      {/* Floating dynamic ring appears wherever the user touches/drags */}
+      {origin && (
+        <div
+          style={{
+            left: origin.x - 56,
+            top: origin.y - 56,
+          }}
+          className="pointer-events-none fixed flex h-28 w-28 items-center justify-center rounded-full border-2 border-white/50 bg-slate-900/30 shadow-xl backdrop-blur-[2px]"
+        >
+          <div className="h-14 w-14 rounded-full border border-dashed border-white/30" />
+          <div
+            style={{ transform: `translate3d(${knob.x}px, ${knob.y}px, 0)` }}
+            className="absolute h-12 w-12 rounded-full border-2 border-white bg-emerald-400/90 shadow-lg"
+          />
+        </div>
+      )}
     </div>
   );
 }
