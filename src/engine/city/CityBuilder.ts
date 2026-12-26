@@ -3,6 +3,7 @@ import {
   CITY_1_ENTITIES,
   CITY_PALETTE,
   CITY_ROADS,
+  CityEntityConfig,
   ZoneId,
 } from '@/data/cities/city1-brew-city';
 import { MaterialLibrary } from './Materials';
@@ -27,6 +28,29 @@ interface ConfettiPiece {
   life: number;
 }
 
+interface PadVisual {
+  label: string;
+  cost: number;
+  lastPaid: number;
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+  fillBar: THREE.Mesh;
+}
+
+export interface NextGoalInfo {
+  id: string;
+  label: string;
+  cost: number;
+  zone: ZoneId;
+  padWorldPos: THREE.Vector3;
+}
+
+function fmtShortMoney(n: number): string {
+  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `$${(n / 1_000).toFixed(1)}K`;
+  return `$${Math.floor(n).toLocaleString()}`;
+}
+
 export class CityBuilder {
   public readonly scene: THREE.Scene;
   public readonly mats = new MaterialLibrary();
@@ -36,6 +60,8 @@ export class CityBuilder {
   private readonly animRefs: AnimatedRefs = { conveyorItems: [], yachts: [] };
   private readonly traffic: TrafficCar[] = [];
   private readonly confetti: ConfettiPiece[] = [];
+  private readonly padVisuals = new Map<string, PadVisual>();
+  private readonly nextGoalBeacon = new THREE.Group();
   private oceanMesh!: THREE.Mesh;
   private elapsed = 0;
 
@@ -47,6 +73,8 @@ export class CityBuilder {
     this.buildInstancedProps();
     this.buildAmbientTraffic();
     this.buildAllZones();
+    this.buildNextGoalBeacon();
+    this.refreshNextGoalBeacon();
   }
 
   private setupAtmosphere() {
@@ -62,41 +90,34 @@ export class CityBuilder {
   }
 
   private buildTerrainAndOcean() {
-    // Main City Grass Base (X: -120..+120, Z: -175..+70)
     const land = new THREE.Mesh(new THREE.BoxGeometry(240, 1, 245), this.mats.parkGrass);
     land.position.set(0, -0.5, -52.5);
     this.scene.add(land);
 
-    // Waterfront Promenade Concrete Slab (Zone 6 base)
     const promenade = new THREE.Mesh(new THREE.BoxGeometry(164, 0.24, 40), this.mats.sidewalk);
     promenade.position.set(0, 0.02, -155);
     this.scene.add(promenade);
 
-    // Stylized Ocean extending North past Z = -175
     this.oceanMesh = new THREE.Mesh(new THREE.PlaneGeometry(360, 180), this.mats.coastalBlue);
     this.oceanMesh.rotation.x = -Math.PI / 2;
     this.oceanMesh.position.set(0, -0.15, -264);
     this.scene.add(this.oceanMesh);
 
-    // Harbor Water Cutout for Yacht Club Pier
     const harborBay = new THREE.Mesh(new THREE.PlaneGeometry(34, 24), this.mats.coastalBlue);
     harborBay.rotation.x = -Math.PI / 2;
     harborBay.position.set(-58, 0.16, -172);
     this.scene.add(harborBay);
 
-    // Starting Sidewalk Pad (Zone 1)
     const z1Pad = new THREE.Mesh(new THREE.BoxGeometry(26, 0.2, 14), this.mats.sidewalk);
     z1Pad.position.set(0, 0.04, 3);
     this.scene.add(z1Pad);
 
-    // Downtown Sidewalk Strips along Grand Avenue
     [-11, 11].forEach((sx) => {
       const walk = new THREE.Mesh(new THREE.BoxGeometry(4, 0.2, 85), this.mats.sidewalk);
       walk.position.set(sx, 0.04, -82.5);
       this.scene.add(walk);
     });
 
-    // Grand Avenue Central Green Median
     const median = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.26, 82), this.mats.grassDeep);
     median.position.set(0, 0.08, -82.5);
     this.scene.add(median);
@@ -126,13 +147,12 @@ export class CityBuilder {
       }
     });
 
-    // Zebra Crosswalks at Key Intersections
     const stripeGeo = new THREE.BoxGeometry(0.65, 0.05, 3.2);
     const crosswalks: [number, number][] = [
-      [0, 15],      // Zone 1 front
-      [-5.5, -36],  // Midtown West
-      [5.5, -36],   // Midtown East
-      [0, -130],    // Skyline Plaza
+      [0, 15],
+      [-5.5, -36],
+      [5.5, -36],
+      [0, -130],
     ];
     crosswalks.forEach(([cx, cz]) => {
       for (let i = -2; i <= 2; i++) {
@@ -144,16 +164,15 @@ export class CityBuilder {
   }
 
   private buildInstancedProps() {
-    // Tree Coordinates (Median + Outer Perimeter + Parks)
     const treePositions: [number, number][] = [];
-    for (let z = -120; z <= -46; z += 11) treePositions.push([0, z]); // Grand Ave median
+    for (let z = -120; z <= -46; z += 11) treePositions.push([0, z]);
     for (let x = -74; x <= 74; x += 12) {
-      treePositions.push([x, 24]);  // South border
-      treePositions.push([x, -30.5]); // North side of Zone 2-4
+      treePositions.push([x, 24]);
+      treePositions.push([x, -30.5]);
     }
     for (let z = -124; z <= 6; z += 13) {
-      treePositions.push([-72, z]); // West skyline border
-      treePositions.push([72, z]);  // East skyline border
+      treePositions.push([-72, z]);
+      treePositions.push([72, z]);
     }
 
     const count = treePositions.length;
@@ -179,7 +198,6 @@ export class CityBuilder {
     });
     this.scene.add(trunkMesh, crown1, crown2);
 
-    // Streetlights along Main Roads
     const lampPositions: [number, number][] = [];
     for (let x = -66; x <= 66; x += 16) {
       lampPositions.push([x, 9.4]);
@@ -190,8 +208,16 @@ export class CityBuilder {
       lampPositions.push([10.2, z]);
     }
 
-    const poleMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.1, 0.14, 4.4, 6), this.mats.darkRoof, lampPositions.length);
-    const bulbMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.32, 8, 8), this.mats.goldBright, lampPositions.length);
+    const poleMesh = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.1, 0.14, 4.4, 6),
+      this.mats.darkRoof,
+      lampPositions.length
+    );
+    const bulbMesh = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(0.32, 8, 8),
+      this.mats.goldBright,
+      lampPositions.length
+    );
 
     lampPositions.forEach(([lx, lz], i) => {
       dummy.scale.set(1, 1, 1);
@@ -241,6 +267,174 @@ export class CityBuilder {
     });
   }
 
+  private drawPadCanvas(canvas: HTMLCanvasElement, label: string, paid: number, cost: number) {
+    const ctx = canvas.getContext('2d')!;
+    const w = canvas.width;
+    const h = canvas.height;
+    const remaining = Math.max(0, cost - paid);
+    const pct = cost > 0 ? Math.min(1, paid / cost) : 0;
+
+    ctx.fillStyle = paid > 0 ? '#0F172A' : '#DC2626';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.strokeStyle = paid > 0 ? '#22C55E' : '#FFFFFF';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(6, 6, w - 12, h - 12);
+
+    // Title
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 40px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label.toUpperCase().slice(0, 20), w / 2, 50);
+
+    if (paid > 0) {
+      // Paid vs Remaining breakdown
+      ctx.fillStyle = '#4ADE80';
+      ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`PAID ${fmtShortMoney(paid)} / ${fmtShortMoney(cost)}`, w / 2, 106);
+
+      ctx.fillStyle = '#FEF08A';
+      ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`LEFT: ${fmtShortMoney(remaining)}`, w / 2, 152);
+    } else {
+      ctx.fillStyle = '#FEF08A';
+      ctx.font = 'bold 46px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`BUY ${fmtShortMoney(cost)}`, w / 2, 122);
+    }
+
+    // Progress bar at bottom of signboard
+    const barX = 36;
+    const barY = h - 38;
+    const barW = w - 72;
+    const barH = 20;
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(barX, barY, barW, barH);
+    if (pct > 0) {
+      ctx.fillStyle = '#22C55E';
+      ctx.fillRect(barX, barY, Math.max(10, barW * pct), barH);
+    }
+  }
+
+  private createDynamicUnlockPad(cfg: CityEntityConfig): THREE.Group {
+    const group = new THREE.Group();
+
+    const base = new THREE.Mesh(
+      new THREE.BoxGeometry(2.9, 0.12, 2.9),
+      this.mats.get('padRing', CITY_PALETTE.cashGreen, { transparent: true, opacity: 0.85, emissive: 0x16a34a })
+    );
+    base.position.y = 0.2;
+    group.add(base);
+
+    const inner = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.14, 2.3), this.mats.warmCream);
+    inner.position.y = 0.2;
+    group.add(inner);
+
+    // 3D floor fill bar that grows from 0 -> 1 as cash is invested
+    const fillBar = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.17, 2.2), this.mats.cashGreen);
+    fillBar.position.set(0, 0.21, 0);
+    fillBar.scale.set(0.001, 1, 1);
+    fillBar.visible = false;
+    group.add(fillBar);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 224;
+    this.drawPadCanvas(canvas, cfg.label, 0, cfg.cost);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    const signMat = new THREE.MeshBasicMaterial({ map: texture });
+    const sign = new THREE.Mesh(new THREE.PlaneGeometry(3.9, 1.7), signMat);
+    sign.position.set(0, 1.85, 0);
+    sign.rotation.x = -0.35;
+    group.add(sign);
+
+    this.padVisuals.set(cfg.id, {
+      label: cfg.label,
+      cost: cfg.cost,
+      lastPaid: 0,
+      canvas,
+      texture,
+      fillBar,
+    });
+
+    return group;
+  }
+
+  public updatePadProgress(id: string, paid: number) {
+    const vis = this.padVisuals.get(id);
+    if (!vis) return;
+    const clamped = Math.max(0, Math.min(vis.cost, Math.floor(paid)));
+    if (clamped === vis.lastPaid && clamped > 0) return;
+
+    vis.lastPaid = clamped;
+    this.drawPadCanvas(vis.canvas, vis.label, clamped, vis.cost);
+    vis.texture.needsUpdate = true;
+
+    const pct = vis.cost > 0 ? clamped / vis.cost : 0;
+    if (pct > 0.005) {
+      vis.fillBar.visible = true;
+      vis.fillBar.scale.set(pct, 1, 1);
+      vis.fillBar.position.x = -1.1 * (1 - pct);
+    } else {
+      vis.fillBar.visible = false;
+    }
+  }
+
+  private buildNextGoalBeacon() {
+    // Floating downward golden arrow pointing at the next buyable pad
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.75, 1.4, 8), this.mats.goldBright);
+    cone.rotation.x = Math.PI;
+    cone.position.y = 4.2;
+
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 1.1, 8), this.mats.goldBright);
+    stem.position.y = 5.2;
+
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(1.7, 2.15, 24),
+      this.mats.get('beaconRing', CITY_PALETTE.amberGold, { transparent: true, opacity: 0.9 })
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.22;
+
+    this.nextGoalBeacon.add(cone, stem, ring);
+    this.nextGoalBeacon.visible = false;
+    this.scene.add(this.nextGoalBeacon);
+  }
+
+  public getNextBuyableEntity(): NextGoalInfo | null {
+    const locked = Array.from(this.entities.values())
+      .filter((e) => !e.unlocked && e.config.cost > 0 && e.padGroup)
+      .sort((a, b) => {
+        if (a.config.zone !== b.config.zone) return a.config.zone - b.config.zone;
+        return a.config.cost - b.config.cost;
+      });
+
+    if (locked.length === 0) return null;
+    const next = locked[0];
+    const padWorldPos = new THREE.Vector3();
+    next.padGroup!.getWorldPosition(padWorldPos);
+
+    return {
+      id: next.id,
+      label: next.config.label,
+      cost: next.config.cost,
+      zone: next.config.zone,
+      padWorldPos,
+    };
+  }
+
+  public refreshNextGoalBeacon() {
+    const next = this.getNextBuyableEntity();
+    if (!next) {
+      this.nextGoalBeacon.visible = false;
+      return;
+    }
+    this.nextGoalBeacon.visible = true;
+    this.nextGoalBeacon.position.set(next.padWorldPos.x, 0, next.padWorldPos.z);
+  }
+
   private buildAllZones() {
     CITY_1_ENTITIES.forEach((cfg) => {
       const root = new THREE.Group();
@@ -257,7 +451,7 @@ export class CityBuilder {
 
       let padGroup: THREE.Group | undefined;
       if (!startUnlocked && cfg.cost > 0) {
-        padGroup = this.mats.createUnlockPadMesh(cfg.label, cfg.cost);
+        padGroup = this.createDynamicUnlockPad(cfg);
         const [ox, oz] = cfg.padOffset ?? [0, cfg.size[2] / 2 + 2.2];
         padGroup.position.set(ox, 0, oz);
         padGroup.userData = { entityId: cfg.id };
@@ -295,11 +489,12 @@ export class CityBuilder {
 
     this.spawnConfetti(ent.root.position.clone().add(new THREE.Vector3(0, 3, 0)));
 
-    // Auto-unlock Finale Monument & World Map when City Hall is bought
     if (id === 'z6_brew_tower_hq') {
       this.unlockEntity('z6_golden_cup');
       this.unlockEntity('z6_world_portal');
     }
+
+    this.refreshNextGoalBeacon();
   }
 
   public unlockUpToZone(maxZone: ZoneId) {
@@ -308,6 +503,7 @@ export class CityBuilder {
         this.unlockEntity(ent.id);
       }
     });
+    this.refreshNextGoalBeacon();
   }
 
   public resetToActOne() {
@@ -319,7 +515,9 @@ export class CityBuilder {
       ent.unlockedGroup.visible = keep;
       ent.unlockedGroup.scale.set(1, 1, 1);
       if (ent.padGroup) ent.padGroup.visible = !keep;
+      this.updatePadProgress(ent.id, 0);
     });
+    this.refreshNextGoalBeacon();
   }
 
   public getOwnershipStats() {
@@ -356,24 +554,29 @@ export class CityBuilder {
     const clampedDt = Math.min(dt, 0.05);
     this.elapsed += clampedDt;
 
-    // 1. Building Pop-In Spring Animation
     this.entities.forEach((ent) => {
       if (ent.unlocked && ent.popProgress < 1) {
         ent.popProgress = Math.min(1, ent.popProgress + clampedDt * 2.6);
         const t = ent.popProgress;
-        // Overshoot spring curve
         const s = t < 0.7 ? (t / 0.7) * 1.12 : 1.12 - ((t - 0.7) / 0.3) * 0.12;
         ent.unlockedGroup.scale.set(1, Math.max(0.05, s), 1);
       }
     });
 
-    // 2. Factory Conveyor Belt Crates
+    if (this.nextGoalBeacon.visible) {
+      const bob = Math.sin(this.elapsed * 4.2) * 0.45;
+      this.nextGoalBeacon.children[0].position.y = 4.1 + bob;
+      this.nextGoalBeacon.children[1].position.y = 5.1 + bob;
+      this.nextGoalBeacon.children[0].rotation.y += clampedDt * 2.2;
+      const ringPulse = 1 + Math.sin(this.elapsed * 4.5) * 0.1;
+      this.nextGoalBeacon.children[2].scale.set(ringPulse, ringPulse, 1);
+    }
+
     this.animRefs.conveyorItems.forEach((crate) => {
       crate.position.x += clampedDt * 3.8;
       if (crate.position.x > 13.5) crate.position.x = -13.5;
     });
 
-    // 3. Rotating Golden Cup Monument & Portal Ring
     if (this.animRefs.goldenCup) {
       this.animRefs.goldenCup.rotation.y += clampedDt * 0.9;
       this.animRefs.goldenCup.position.y = 4.4 + Math.sin(this.elapsed * 2.2) * 0.25;
@@ -382,14 +585,12 @@ export class CityBuilder {
       this.animRefs.portalRing.rotation.z += clampedDt * 1.4;
     }
 
-    // 4. Bobbing Harbor Yachts & Ocean Shimmer
     this.animRefs.yachts.forEach((y, idx) => {
       y.position.y = 0.15 + Math.sin(this.elapsed * 2 + idx) * 0.14;
       y.rotation.z = Math.sin(this.elapsed * 1.5 + idx) * 0.04;
     });
     this.oceanMesh.position.y = -0.18 + Math.sin(this.elapsed * 1.2) * 0.06;
 
-    // 5. Airport Runway Jet Loop
     if (this.animRefs.airplane) {
       this.animRefs.airplane.position.x += clampedDt * 9;
       if (this.animRefs.airplane.position.x > 18) {
@@ -399,7 +600,6 @@ export class CityBuilder {
       this.animRefs.airplane.position.y = 0.2 + lift;
     }
 
-    // 6. Ambient City Traffic
     this.traffic.forEach((car) => {
       if (car.axis === 'x') {
         car.mesh.position.x += car.speed * clampedDt;
@@ -412,7 +612,6 @@ export class CityBuilder {
       }
     });
 
-    // 7. Confetti Burst Physics
     for (let i = this.confetti.length - 1; i >= 0; i--) {
       const c = this.confetti[i];
       c.life -= clampedDt;
@@ -428,6 +627,8 @@ export class CityBuilder {
   }
 
   public dispose() {
+    this.padVisuals.forEach((v) => v.texture.dispose());
+    this.padVisuals.clear();
     this.mats.dispose();
   }
 }
