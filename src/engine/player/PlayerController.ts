@@ -59,6 +59,7 @@ export interface PlayerHudSnapshot {
   stackCount: number;
   maxStack: number;
   cashMultiplier: number;
+  scooterActive: boolean;
   hint: string;
   activePad: ActivePadProgress | null;
 }
@@ -67,6 +68,7 @@ export interface PlayerCallbacks {
   onHudChange: (snapshot: PlayerHudSnapshot) => void;
   onBanner: (text: string) => void;
   onEntityUnlocked: (entityId: string) => void;
+  onCashEarned?: (amount: number) => void;
 }
 
 export class PlayerController {
@@ -76,6 +78,9 @@ export class PlayerController {
   public moveSpeed = 9.5;
   public brewInterval = 0.36;
   public cashMultiplier = 1.0;
+  public fameMultiplier = 1.0;
+  public extraStaffPassivePerSec = 0;
+  public scooterActive = false;
 
   private readonly city: CityBuilder;
   private readonly callbacks: PlayerCallbacks;
@@ -88,6 +93,7 @@ export class PlayerController {
   private readonly rightArm: THREE.Mesh;
   private readonly bodyGroup = new THREE.Group();
   private readonly stackAnchor = new THREE.Group();
+  private readonly scooterMesh = new THREE.Group();
   private readonly guideArrow = new THREE.Group();
 
   private readonly velocity = new THREE.Vector3();
@@ -128,6 +134,7 @@ export class PlayerController {
     this.leftArm = leftArm;
     this.rightArm = rightArm;
 
+    this.buildScooterMesh();
     this.city.scene.add(this.root);
     this.buildGuideArrow();
     this.buildInteractionRings();
@@ -142,8 +149,26 @@ export class PlayerController {
     this.effects = effects;
   }
 
+  public setFameMultiplier(mult: number) {
+    this.fameMultiplier = Math.max(1, mult);
+    this.emitHud();
+  }
+
+  public setExtraStaffPassive(perSec: number) {
+    this.extraStaffPassivePerSec = Math.max(0, perSec);
+  }
+
+  public setScooterActive(active: boolean) {
+    this.scooterActive = active;
+    this.scooterMesh.visible = active;
+    this.bodyGroup.position.y = active ? 0.42 : 0;
+    this.leftLeg.position.y = active ? 0.68 : 0.48;
+    this.rightLeg.position.y = active ? 0.68 : 0.48;
+    this.emitHud();
+  }
+
   public getEffectiveCashMultiplier(): number {
-    return this.cashMultiplier * (this.effects?.getCashEventMultiplier() ?? 1);
+    return this.cashMultiplier * this.fameMultiplier * (this.effects?.getCashEventMultiplier() ?? 1);
   }
 
   public applyUpgradeLevels(levels: UpgradeLevels) {
@@ -182,8 +207,10 @@ export class PlayerController {
 
   public isNearHQOffice(): boolean {
     const hqUnlocked = Boolean(this.city.entities.get('z3_hq_office')?.unlocked);
-    if (!hqUnlocked) return false;
-    return Math.hypot(this.root.position.x - -38.5, this.root.position.z - -4.0) < 3.2;
+    const towerUnlocked = Boolean(this.city.entities.get('z6_brew_tower_hq')?.unlocked);
+    if (hqUnlocked && Math.hypot(this.root.position.x - -38.5, this.root.position.z - -2.5) < 4.5) return true;
+    if (towerUnlocked && Math.hypot(this.root.position.x - 0, this.root.position.z - -145) < 4.5) return true;
+    return false;
   }
 
   public spendCash(amount: number): boolean {
@@ -198,7 +225,7 @@ export class PlayerController {
     const skinMat = mats.get('baristaSkin', 0xfdba74);
     const pantsMat = mats.get('baristaPants', 0x1e293b);
 
-    const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.68, 16), mats.shadowBlob);
+    const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.72, 16), mats.shadowBlob);
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.16;
     this.root.add(shadow);
@@ -248,7 +275,38 @@ export class PlayerController {
     return { leftLeg, rightLeg, leftArm, rightArm };
   }
 
-  // Orbiting 3D Guidance Arrow pointing straight toward the next buyable pad
+  // Low-Poly Electric Brew Scooter mounted beneath player when active
+  private buildScooterMesh() {
+    const mats = this.city.mats;
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.22, 1.85), mats.amberGold);
+    deck.position.set(0, 0.45, 0);
+
+    const stem = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.95, 0.14), mats.brewGreen);
+    stem.position.set(0, 0.98, 0.72);
+    stem.rotation.x = -0.18;
+
+    const handleBar = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.1, 0.1), mats.darkRoof);
+    handleBar.position.set(0, 1.42, 0.64);
+
+    const headlight = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), mats.goldBright);
+    headlight.position.set(0, 1.2, 0.82);
+
+    const rearBox = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.55, 0.55), mats.brewGreen);
+    rearBox.position.set(0, 0.82, -0.68);
+
+    const wheelGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.22, 10);
+    const frontW = new THREE.Mesh(wheelGeo, mats.darkRoof);
+    frontW.rotation.z = Math.PI / 2;
+    frontW.position.set(0, 0.28, 0.75);
+    const backW = new THREE.Mesh(wheelGeo, mats.darkRoof);
+    backW.rotation.z = Math.PI / 2;
+    backW.position.set(0, 0.28, -0.72);
+
+    this.scooterMesh.add(deck, stem, handleBar, headlight, rearBox, frontW, backW);
+    this.scooterMesh.visible = false;
+    this.root.add(this.scooterMesh);
+  }
+
   private buildGuideArrow() {
     const mats = this.city.mats;
     const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.1, 0.72), mats.goldBright);
@@ -386,15 +444,16 @@ export class PlayerController {
     const normX = mag > 1 ? inputX / mag : inputX;
     const normZ = mag > 1 ? inputZ / mag : inputZ;
 
+    const effectiveSpeed = this.scooterActive ? this.moveSpeed * 2.1 : this.moveSpeed;
+
     this.prevVelocity.copy(this.velocity);
-    const targetVx = normX * this.moveSpeed;
-    const targetVz = normZ * this.moveSpeed;
+    const targetVx = normX * effectiveSpeed;
+    const targetVz = normZ * effectiveSpeed;
     const smooth = 1 - Math.exp(-16 * step);
 
     this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, targetVx, smooth);
     this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, targetVz, smooth);
 
-    // Snap tiny velocity drift to exact zero so hero stops crisply
     if (mag < 0.01 && Math.hypot(this.velocity.x, this.velocity.z) < 0.08) {
       this.velocity.set(0, 0, 0);
     }
@@ -411,22 +470,34 @@ export class PlayerController {
       while (diff < -Math.PI) diff += Math.PI * 2;
       this.root.rotation.y += diff * Math.min(1, step * 14);
 
-      this.walkCycle += step * speed * 1.9;
-      const swing = Math.sin(this.walkCycle) * 0.65;
-      this.leftLeg.rotation.x = swing;
-      this.rightLeg.rotation.x = -swing;
-      this.bodyGroup.position.y = Math.abs(Math.cos(this.walkCycle)) * 0.07;
+      if (this.scooterActive) {
+        this.leftLeg.rotation.x = 0.2;
+        this.rightLeg.rotation.x = 0.2;
+        this.scooterMesh.rotation.z = THREE.MathUtils.lerp(this.scooterMesh.rotation.z, -diff * 0.25, step * 10);
+      } else {
+        this.walkCycle += step * speed * 1.9;
+        const swing = Math.sin(this.walkCycle) * 0.65;
+        this.leftLeg.rotation.x = swing;
+        this.rightLeg.rotation.x = -swing;
+        this.bodyGroup.position.y = Math.abs(Math.cos(this.walkCycle)) * 0.07;
+      }
     } else {
       this.leftLeg.rotation.x = THREE.MathUtils.lerp(this.leftLeg.rotation.x, 0, step * 10);
       this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, 0, step * 10);
-      this.bodyGroup.position.y = THREE.MathUtils.lerp(this.bodyGroup.position.y, 0, step * 10);
+      this.scooterMesh.rotation.z = THREE.MathUtils.lerp(this.scooterMesh.rotation.z, 0, step * 10);
+      this.bodyGroup.position.y = THREE.MathUtils.lerp(this.bodyGroup.position.y, this.scooterActive ? 0.42 : 0, step * 10);
     }
 
-    const armLift = this.stack.length > 0 ? -1.15 : Math.sin(this.walkCycle) * (speed > 0.25 ? 0.45 : 0);
+    const armLift =
+      this.stack.length > 0
+        ? -1.15
+        : this.scooterActive
+          ? -0.85
+          : Math.sin(this.walkCycle) * (speed > 0.25 ? 0.45 : 0);
     this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, armLift, step * 12);
     this.rightArm.rotation.x = THREE.MathUtils.lerp(
       this.rightArm.rotation.x,
-      this.stack.length > 0 ? -1.15 : -armLift,
+      this.stack.length > 0 || this.scooterActive ? armLift : -armLift,
       step * 12
     );
 
@@ -473,8 +544,8 @@ export class PlayerController {
 
     const stiffness = 62;
     const damping = 7.5;
-    const forceX = -localAccX * 0.032 - this.sway.x * stiffness - this.swayVel.x * damping;
-    const forceZ = -localAccZ * 0.032 - this.sway.y * stiffness - this.swayVel.y * damping;
+    const forceX = -localAccX * 0.028 - this.sway.x * stiffness - this.swayVel.x * damping;
+    const forceZ = -localAccZ * 0.028 - this.sway.y * stiffness - this.swayVel.y * damping;
 
     this.swayVel.x += forceX * dt;
     this.swayVel.y += forceZ * dt;
@@ -482,7 +553,9 @@ export class PlayerController {
     this.sway.y = THREE.MathUtils.clamp(this.sway.y + this.swayVel.y * dt, -1.6, 1.6);
 
     const walkBob =
-      Math.sin(this.walkCycle) * Math.min(1, Math.hypot(this.velocity.x, this.velocity.z) / this.moveSpeed);
+      this.scooterActive
+        ? 0
+        : Math.sin(this.walkCycle) * Math.min(1, Math.hypot(this.velocity.x, this.velocity.z) / this.moveSpeed);
 
     this.stack.forEach((item, i) => {
       if (item.pop < 1) {
@@ -619,12 +692,13 @@ export class PlayerController {
   private updateCashMagnet(dt: number) {
     let collectedSum = 0;
     const playerPos = this.root.position;
+    const magnetRange = this.scooterActive ? 3.8 : 2.6;
 
     for (let i = this.cashBills.length - 1; i >= 0; i--) {
       const bill = this.cashBills[i];
       const dist = Math.hypot(playerPos.x - bill.mesh.position.x, playerPos.z - bill.mesh.position.z);
 
-      if (dist < 2.6) bill.collecting = true;
+      if (dist < magnetRange) bill.collecting = true;
 
       if (bill.collecting) {
         this.tmpVec.set(playerPos.x, 1.1, playerPos.z);
@@ -642,6 +716,7 @@ export class PlayerController {
     }
 
     if (collectedSum > 0) {
+      this.callbacks.onCashEarned?.(collectedSum);
       this.effects?.spawnCashPopup(
         new THREE.Vector3(playerPos.x, 2.7, playerPos.z),
         collectedSum,
@@ -732,9 +807,11 @@ export class PlayerController {
     if (this.passiveTimer >= 1.0) {
       this.passiveTimer = 0;
       const { passivePerSec } = this.city.getOwnershipStats();
-      if (passivePerSec > 0) {
-        const earned = Math.round(passivePerSec * this.getEffectiveCashMultiplier());
+      const baseTotal = passivePerSec + this.extraStaffPassivePerSec;
+      if (baseTotal > 0) {
+        const earned = Math.round(baseTotal * this.getEffectiveCashMultiplier());
         this.cash += earned;
+        this.callbacks.onCashEarned?.(earned);
         this.effects?.spawnCashPopup(
           new THREE.Vector3(this.root.position.x, 3.1, this.root.position.z),
           earned,
@@ -747,6 +824,7 @@ export class PlayerController {
 
   public addCash(amount: number) {
     this.cash += amount;
+    this.callbacks.onCashEarned?.(amount);
     audio.playCashChime();
     this.effects?.spawnCashPopup(
       new THREE.Vector3(this.root.position.x, 2.8, this.root.position.z),
@@ -756,14 +834,15 @@ export class PlayerController {
     this.emitHud();
   }
 
-  public reset() {
+  public reset(startingCash = 50) {
     this.root.position.set(0, 0, 3.6);
     this.root.rotation.y = 0;
     this.velocity.set(0, 0, 0);
-    this.cash = 50;
+    this.cash = startingCash;
     this.padPaid.clear();
     this.activePad = null;
     this.lastPadHash = '';
+    this.setScooterActive(false);
     this.applyUpgradeLevels({ ...DEFAULT_UPGRADES });
 
     while (this.stack.length > 0) {
@@ -792,6 +871,7 @@ export class PlayerController {
       stackCount: this.stack.length,
       maxStack: this.maxStack,
       cashMultiplier: this.cashMultiplier,
+      scooterActive: this.scooterActive,
       hint: this.lastHint,
       activePad: this.activePad,
     });
