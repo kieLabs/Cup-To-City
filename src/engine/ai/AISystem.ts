@@ -159,7 +159,6 @@ export interface AICallbacks {
   onTableCleaned?: () => void;
 }
 
-// Strict Customer Palette: ZERO White and ZERO Red (reserved for AI Servers!)
 const CUSTOMER_SHIRTS = [0x2563eb, 0x9333ea, 0x0d9488, 0xea580c, 0x16a34a, 0x0284c7, 0xd97706];
 const SERVER_WHITE_SHIRT = 0xffffff;
 const SERVER_RED_CAP = 0xdc2626;
@@ -176,7 +175,7 @@ const DRIVE_THRU_WAYPOINTS = [
   new THREE.Vector3(-53, 0.1, 10),
   new THREE.Vector3(-53, 0.1, -26),
   new THREE.Vector3(-24, 0.1, -26),
-  new THREE.Vector3(-24, 0.1, -8), // Pickup Window stop
+  new THREE.Vector3(-24, 0.1, -8),
   new THREE.Vector3(-24, 0.1, 12),
 ];
 
@@ -220,7 +219,6 @@ export class AISystem {
   private readonly flyingTrash: FlyingTrash[] = [];
   private readonly bubbleCache = new Map<string, THREE.MeshBasicMaterial>();
 
-  // Interactive Drive-Thru Cars + City Commuter Bus + Open HQ Accounting Floor
   private readonly driveThruCars: DriveThruCarAgent[] = [];
   private readonly busCommuters: BusCommuter[] = [];
   private readonly openHQGroup = new THREE.Group();
@@ -337,7 +335,7 @@ export class AISystem {
       ctx.stroke();
 
       ctx.fillStyle = fg;
-      ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+      ctx.font = 'bold 26px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(text, 128, 45);
@@ -347,6 +345,11 @@ export class AISystem {
       this.bubbleCache.set(key, new THREE.MeshBasicMaterial({ map: tex, transparent: true }));
     }
     return this.bubbleCache.get(key)!;
+  }
+
+  private createFlatSignMesh(text: string, w: number, h: number, bg: string, fg: string): THREE.Mesh {
+    const mat = this.getBubbleMaterial(text, bg, fg);
+    return new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
   }
 
   public createProductProp(productId: CounterProductId): THREE.Group {
@@ -512,7 +515,6 @@ export class AISystem {
     rightLeg.position.set(0.15, 0.45, 0);
     root.add(leftLeg, rightLeg);
 
-    // Crisp White Uniform Shirt + Red Tie/Apron + Red Cap (Gold Cap for HR Managers)
     const torso = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.8, 0.4), whiteMat);
     torso.position.y = 1.1;
     const redTie = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.46, 0.06), trimMat);
@@ -527,9 +529,12 @@ export class AISystem {
 
     root.add(torso, redTie, head, capTop, capBrim);
 
-    const tag = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.65, 0.44),
-      this.getBubbleMaterial(tagText, isManager ? '#F59E0B' : '#DC2626', isManager ? '#0F172A' : '#FFFFFF')
+    const tag = this.createFlatSignMesh(
+      tagText,
+      1.65,
+      0.44,
+      isManager ? '#F59E0B' : '#DC2626',
+      isManager ? '#0F172A' : '#FFFFFF'
     );
     tag.position.set(0, 2.75, 0);
     root.add(tag);
@@ -577,10 +582,7 @@ export class AISystem {
     }
 
     if (badge) {
-      const tag = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.5, 0.46),
-        this.getBubbleMaterial(badge.text, badge.bg, badge.fg)
-      );
+      const tag = this.createFlatSignMesh(badge.text, 1.5, 0.46, badge.bg, badge.fg);
       tag.position.set(0, 2.75, 0);
       root.add(tag);
     }
@@ -596,8 +598,8 @@ export class AISystem {
 
     this.openHQBuilt = true;
     const mats = this.city.mats;
+    const deskWoodMat = mats.get('hqDeskWood', 0xd97706);
 
-    // Open-air sunlit glass HQ Accounting Terrace right in front of Brew HQ Office
     const floor = new THREE.Mesh(new THREE.BoxGeometry(14, 0.18, 6.2), mats.warmCream);
     floor.position.set(-38.5, 0.18, -2.5);
     this.openHQGroup.add(floor);
@@ -606,9 +608,8 @@ export class AISystem {
     curb.position.set(-38.5, 0.32, 0.65);
     this.openHQGroup.add(curb);
 
-    // 4 Open Accounting Workstations with Monitors & Green Cash Ledgers
     [-43.2, -40.1, -37.0, -33.9].forEach((dx) => {
-      const desk = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.9, 1.2), mats.woodLight);
+      const desk = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.9, 1.2), deskWoodMat);
       desk.position.set(dx, 0.65, -3.1);
       const monitor = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.55, 0.1), mats.glass);
       monitor.position.set(dx, 1.4, -3.35);
@@ -617,7 +618,7 @@ export class AISystem {
       this.openHQGroup.add(desk, monitor, ledger);
     });
 
-    const sign = mats.createSignMesh('HQ ACCOUNTS & HR', 6.5, 1.15, '#0F172A', '#4ADE80');
+    const sign = this.createFlatSignMesh('HQ ACCOUNTS & HR', 6.5, 1.15, '#0F172A', '#4ADE80');
     sign.position.set(-38.5, 2.6, -5.2);
     this.openHQGroup.add(sign);
   }
@@ -659,7 +660,6 @@ export class AISystem {
 
       if (dist < 0.4) {
         if (car.waypointIndex === 3 && !car.served) {
-          // Stopped at Drive-Thru Window — serve Brew Box & drop cash!
           car.waitTimer += dt;
           const staffSpeedBoost = 1 + (this.hiredAreaStaff.z3_drivethru_staff ?? 0) * 0.4;
           if (car.waitTimer >= 1.8 / staffSpeedBoost) {
@@ -698,7 +698,7 @@ export class AISystem {
       stripe.position.y = 1.25;
       const win = new THREE.Mesh(new THREE.BoxGeometry(2.84, 0.75, 6.8), mats.glass);
       win.position.y = 2.0;
-      const sign = mats.createSignMesh('CITY BUS', 2.4, 0.6, '#0F172A', '#FEF08A');
+      const sign = this.createFlatSignMesh('CITY BUS', 2.4, 0.6, '#0F172A', '#FEF08A');
       sign.position.set(0, 2.45, 4.15);
       bus.add(hull, stripe, win, sign);
       bus.position.set(-5.5, 0.1, -118);
@@ -715,7 +715,6 @@ export class AISystem {
         this.busState = 'boarding';
         this.busTimer = 3.2;
 
-        // Drop off 5 commuters who walk straight into the Bus/Metro Kiosk!
         for (let i = 0; i < 5; i++) {
           const col = CUSTOMER_SHIRTS[(i + Math.floor(performance.now())) % CUSTOMER_SHIRTS.length];
           const { root, leftLeg, rightLeg } = this.buildLowPolyHumanoid(col);
@@ -926,10 +925,7 @@ export class AISystem {
     }
 
     if (!slot.dirtyAlertMesh) {
-      slot.dirtyAlertMesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.3, 0.48),
-        this.getBubbleMaterial('CLEAN ME', '#FEE2E2', '#B91C1C')
-      );
+      slot.dirtyAlertMesh = this.createFlatSignMesh('CLEAN ME', 1.3, 0.48, '#FEE2E2', '#B91C1C');
       slot.dirtyAlertMesh.position.set(slot.cupPos.x, slot.cupPos.y + 0.95, slot.cupPos.z);
       this.city.scene.add(slot.dirtyAlertMesh);
     } else {
@@ -1094,7 +1090,6 @@ export class AISystem {
       stationary?: boolean;
     }> = [];
 
-    // Auto-deployed starter staff on unlock + Extra hired staff from Brew HQ Global Hiring Panel
     if (this.city.entities.get('z3_drivethru_window')?.unlocked) {
       const count = 1 + (this.hiredAreaStaff.z3_drivethru_staff ?? 0);
       for (let i = 0; i < count; i++) {
@@ -1195,7 +1190,6 @@ export class AISystem {
       }
     }
 
-    // Open-View BREW HQ Finance Accountants working directly at the 4 open HQ desks
     const hqAccountants = this.hiredAreaStaff.z6_hq_accountant ?? 0;
     const deskXs = [-43.2, -40.1, -37.0, -33.9];
     for (let i = 0; i < Math.min(4, hqAccountants); i++) {
