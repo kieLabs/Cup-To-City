@@ -88,6 +88,7 @@ export class PlayerController {
   private readonly rightArm: THREE.Mesh;
   private readonly bodyGroup = new THREE.Group();
   private readonly stackAnchor = new THREE.Group();
+  private readonly guideArrow = new THREE.Group();
 
   private readonly velocity = new THREE.Vector3();
   private readonly prevVelocity = new THREE.Vector3();
@@ -128,6 +129,7 @@ export class PlayerController {
     this.rightArm = rightArm;
 
     this.city.scene.add(this.root);
+    this.buildGuideArrow();
     this.buildInteractionRings();
     this.emitHud();
   }
@@ -246,6 +248,44 @@ export class PlayerController {
     return { leftLeg, rightLeg, leftArm, rightArm };
   }
 
+  // Orbiting 3D Guidance Arrow pointing straight toward the next buyable pad
+  private buildGuideArrow() {
+    const mats = this.city.mats;
+    const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.1, 0.72), mats.goldBright);
+    shaft.position.set(0, 0, 1.35);
+
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.34, 0.62, 6), mats.goldBright);
+    tip.rotation.x = Math.PI / 2;
+    tip.position.set(0, 0, 1.92);
+
+    this.guideArrow.add(shaft, tip);
+    this.guideArrow.position.y = 0.35;
+    this.city.scene.add(this.guideArrow);
+  }
+
+  private updateGuideArrow() {
+    const goal = this.city.getNextBuyableEntity();
+    if (!goal) {
+      this.guideArrow.visible = false;
+      return;
+    }
+
+    const dx = goal.padWorldPos.x - this.root.position.x;
+    const dz = goal.padWorldPos.z - this.root.position.z;
+    const dist = Math.hypot(dx, dz);
+
+    if (dist < 2.6) {
+      this.guideArrow.visible = false;
+      return;
+    }
+
+    this.guideArrow.visible = true;
+    const pulse = 1 + Math.sin(performance.now() * 0.008) * 0.12;
+    this.guideArrow.position.set(this.root.position.x, 0.34, this.root.position.z);
+    this.guideArrow.rotation.y = Math.atan2(dx, dz);
+    this.guideArrow.scale.set(pulse, 1, pulse);
+  }
+
   private buildInteractionRings() {
     const ringGeo = new THREE.RingGeometry(1.15, 1.45, 24);
     const specs: Array<{ x: number; z: number; color: number }> = [
@@ -283,7 +323,7 @@ export class PlayerController {
     audio.playBrewPop(this.stack.length);
 
     if (this.stack.length === this.maxStack) {
-      this.setHint('Tray full! Place items onto the Serving Counter.');
+      this.setHint('Tray full! Stack items onto the Serving Counter.');
     } else {
       this.setHint(`Carrying ${this.stack.length}/${this.maxStack} ${product.name} — stock the Counter!`);
     }
@@ -291,10 +331,11 @@ export class PlayerController {
   }
 
   private dropTopItemOntoCounter(counter: CounterZone) {
-    if (!this.ai || !this.ai.hasCounterSpace(counter)) return;
-    const item = this.stack.pop();
-    if (!item) return;
+    if (!this.ai || this.stack.length === 0) return;
+    const topItem = this.stack[this.stack.length - 1];
+    if (!this.ai.hasCounterSpace(counter, topItem.product.id)) return;
 
+    const item = this.stack.pop()!;
     audio.playServeSwoosh();
 
     const startWorld = new THREE.Vector3();
@@ -309,7 +350,7 @@ export class PlayerController {
     this.flyingDrops.push({
       mesh: item.mesh,
       start: startWorld,
-      end: this.ai.getNextCounterDropPos(counter),
+      end: this.ai.getNextCounterDropPos(counter, item.product.id),
       t: 0,
       counter,
       productId: item.product.id,
@@ -317,7 +358,7 @@ export class PlayerController {
     });
 
     if (this.stack.length === 0) {
-      this.setHint('Items stocked on counter! Stay to serve or grab Cash.');
+      this.setHint('Items stacked on counter! Serve customers or grab Cash.');
     }
     this.emitHud();
   }
@@ -348,10 +389,15 @@ export class PlayerController {
     this.prevVelocity.copy(this.velocity);
     const targetVx = normX * this.moveSpeed;
     const targetVz = normZ * this.moveSpeed;
-    const smooth = 1 - Math.exp(-14 * step);
+    const smooth = 1 - Math.exp(-16 * step);
 
     this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, targetVx, smooth);
     this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, targetVz, smooth);
+
+    // Snap tiny velocity drift to exact zero so hero stops crisply
+    if (mag < 0.01 && Math.hypot(this.velocity.x, this.velocity.z) < 0.08) {
+      this.velocity.set(0, 0, 0);
+    }
 
     this.root.position.x = THREE.MathUtils.clamp(this.root.position.x + this.velocity.x * step, -74, 74);
     this.root.position.z = THREE.MathUtils.clamp(this.root.position.z + this.velocity.z * step, -168, 20);
@@ -385,6 +431,7 @@ export class PlayerController {
     );
 
     this.updateStackWobble(step);
+    this.updateGuideArrow();
     this.handleStations(step);
     this.updateFlyingDrops(step);
     this.updateCashMagnet(step);
@@ -492,11 +539,14 @@ export class PlayerController {
     if (atZ1Counter || atZ2Counter) {
       const counter: CounterZone = atZ2Counter ? 'z2' : 'z1';
 
-      if (this.stack.length > 0 && this.ai?.hasCounterSpace(counter)) {
-        this.depositTimer += dt;
-        if (this.depositTimer >= 0.14) {
-          this.depositTimer = 0;
-          this.dropTopItemOntoCounter(counter);
+      if (this.stack.length > 0 && this.ai) {
+        const topProd = this.stack[this.stack.length - 1].product.id;
+        if (this.ai.hasCounterSpace(counter, topProd)) {
+          this.depositTimer += dt;
+          if (this.depositTimer >= 0.14) {
+            this.depositTimer = 0;
+            this.dropTopItemOntoCounter(counter);
+          }
         }
       } else {
         this.depositTimer = 0;
@@ -597,7 +647,7 @@ export class PlayerController {
         collectedSum,
         collectedSum >= 25
       );
-      this.setHint('Step on any glowing BUY pad to invest & expand!');
+      this.setHint('Follow the golden arrow to expand Brew City!');
       this.emitHud();
     }
   }
@@ -643,14 +693,14 @@ export class PlayerController {
               }
 
               this.callbacks.onEntityUnlocked(ent.id);
-              this.setHint(`${ent.config.label} unlocked! Check out the next area!`);
+              this.setHint(`${ent.config.label} unlocked! Follow the arrow to the next area.`);
               nearestPad = null;
               this.emitHud();
               continue;
             } else {
               audio.playPadTick();
               this.callbacks.onBanner(
-                `${ent.config.label.toUpperCase()} — PAID $${paid.toLocaleString()} / $${ent.config.cost.toLocaleString()} (LEFT $${(ent.config.cost - paid).toLocaleString()})`
+                `${ent.config.label.toUpperCase()} — PAID $${paid.toLocaleString()} / LEFT $${(ent.config.cost - paid).toLocaleString()}`
               );
               this.emitHud();
             }
