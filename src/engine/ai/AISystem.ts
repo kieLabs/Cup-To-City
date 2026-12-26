@@ -159,10 +159,12 @@ export interface AICallbacks {
   onTableCleaned?: () => void;
 }
 
+// Strict Customer Palette: ZERO White and ZERO Red (reserved for AI Servers)
 const CUSTOMER_SHIRTS = [0x2563eb, 0x9333ea, 0x0d9488, 0xea580c, 0x16a34a, 0x0284c7, 0xd97706];
 const SERVER_WHITE_SHIRT = 0xffffff;
 const SERVER_RED_CAP = 0xdc2626;
 const MANAGER_GOLD_CAP = 0xf59e0b;
+const GOLD_BOX_COLOR = 0xfef08a;
 
 const TRASH_BIN_POS = new THREE.Vector3(-7.0, 0, 2.0);
 const Z1_QUEUE_ANCHOR = new THREE.Vector3(0, 0, 7.6);
@@ -411,7 +413,10 @@ export class AISystem {
 
   private createTrashCupProp(): THREE.Group {
     const g = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.11, 0.28, 8), this.city.mats.lockedSlate);
+    const body = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.15, 0.11, 0.28, 8),
+      this.city.mats.get('trashCupMat', 0x64748b)
+    );
     body.position.y = 0.14;
     g.add(body);
     return g;
@@ -690,7 +695,7 @@ export class AISystem {
     if (!this.city.entities.get('z5_metro_kiosk')?.unlocked) return;
 
     if (!this.cityBus) {
-      const bus = new THREE.Group();
+      const busObj = new THREE.Group();
       const mats = this.city.mats;
       const hull = new THREE.Mesh(new THREE.BoxGeometry(2.8, 2.3, 8.2), mats.amberGold);
       hull.position.y = 1.5;
@@ -700,18 +705,20 @@ export class AISystem {
       win.position.y = 2.0;
       const sign = this.createFlatSignMesh('CITY BUS', 2.4, 0.6, '#0F172A', '#FEF08A');
       sign.position.set(0, 2.45, 4.15);
-      bus.add(hull, stripe, win, sign);
-      bus.position.set(-5.5, 0.1, -118);
-      this.city.scene.add(bus);
-      this.cityBus = bus;
+      busObj.add(hull, stripe, win, sign);
+      busObj.position.set(-5.5, 0.1, -118);
+      this.city.scene.add(busObj);
+      this.cityBus = busObj;
       this.busState = 'approaching';
     }
 
+    const bus = this.cityBus;
     const stopZ = -52;
+
     if (this.busState === 'approaching') {
-      this.cityBus.position.z += dt * 13;
-      if (this.cityBus.position.z >= stopZ) {
-        this.cityBus.position.z = stopZ;
+      bus.position.z += dt * 13;
+      if (bus.position.z >= stopZ) {
+        bus.position.z = stopZ;
         this.busState = 'boarding';
         this.busTimer = 3.2;
 
@@ -736,17 +743,17 @@ export class AISystem {
       this.busTimer -= dt;
       if (this.busTimer <= 0) this.busState = 'departing';
     } else if (this.busState === 'departing') {
-      this.cityBus.position.z += dt * 14;
-      if (this.cityBus.position.z >= -41) {
+      bus.position.z += dt * 14;
+      if (bus.position.z >= -41) {
         this.busState = 'cooldown';
         this.busTimer = 8;
-        this.cityBus.visible = false;
+        bus.visible = false;
       }
     } else {
       this.busTimer -= dt;
       if (this.busTimer <= 0) {
-        this.cityBus.position.set(-5.5, 0.1, -120);
-        this.cityBus.visible = true;
+        bus.position.set(-5.5, 0.1, -120);
+        bus.visible = true;
         this.busState = 'approaching';
       }
     }
@@ -1122,7 +1129,7 @@ export class AISystem {
         isManager: true,
         pointA: [-33.0, -1.0],
         pointB: [-25.0, -1.0],
-        boxColor: CITY_PALETTE.goldBright,
+        boxColor: GOLD_BOX_COLOR,
       });
     }
 
@@ -1135,7 +1142,7 @@ export class AISystem {
           isManager: false,
           pointA: [47.5 - i * 1.4, -21.0],
           pointB: [53.5, -14.5 + i * 2.2],
-          boxColor: CITY_PALETTE.goldBright,
+          boxColor: GOLD_BOX_COLOR,
         });
       }
     }
@@ -1147,7 +1154,7 @@ export class AISystem {
         isManager: true,
         pointA: [34.0, -12.0],
         pointB: [45.0, -12.0],
-        boxColor: CITY_PALETTE.goldBright,
+        boxColor: GOLD_BOX_COLOR,
       });
     }
 
@@ -1172,7 +1179,7 @@ export class AISystem {
         isManager: true,
         pointA: [-11.5, -80.0],
         pointB: [11.5, -80.0],
-        boxColor: CITY_PALETTE.goldBright,
+        boxColor: GOLD_BOX_COLOR,
       });
     }
 
