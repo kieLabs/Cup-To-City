@@ -3,7 +3,9 @@ import {
   CITY_1_ENTITIES,
   CITY_PALETTE,
   CITY_ROADS,
+  CITY_THEMES,
   CityEntityConfig,
+  CityThemeId,
   ZoneId,
 } from '@/data/cities/city1-brew-city';
 import { MaterialLibrary } from './Materials';
@@ -13,6 +15,8 @@ import {
   buildUnlockedPrefab,
   BuiltEntity,
 } from './Prefabs';
+
+export type TimeOfDayLabel = 'Day' | 'Sunset' | 'Night' | 'Dawn';
 
 interface TrafficCar {
   mesh: THREE.Group;
@@ -62,8 +66,20 @@ export class CityBuilder {
   private readonly confetti: ConfettiPiece[] = [];
   private readonly padVisuals = new Map<string, PadVisual>();
   private readonly nextGoalBeacon = new THREE.Group();
+
+  private hemiLight!: THREE.HemisphereLight;
+  private sunLight!: THREE.DirectionalLight;
+  private landMesh!: THREE.Mesh;
   private oceanMesh!: THREE.Mesh;
+  private lampBulbMat!: THREE.MeshLambertMaterial;
+
+  private activeTheme: CityThemeId = 'brew-city';
+  private dayCyclePhase = 0.08; // 0..1 full 240s cycle
   private elapsed = 0;
+  private readonly skyColor = new THREE.Color(CITY_PALETTE.skyClear);
+  private readonly cDay = new THREE.Color();
+  private readonly cSunset = new THREE.Color();
+  private readonly cNight = new THREE.Color();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -75,30 +91,111 @@ export class CityBuilder {
     this.buildAllZones();
     this.buildNextGoalBeacon();
     this.refreshNextGoalBeacon();
+    this.setCityTheme('brew-city');
   }
 
   private setupAtmosphere() {
-    this.scene.background = new THREE.Color(CITY_PALETTE.skyClear);
-    this.scene.fog = new THREE.FogExp2(CITY_PALETTE.skyClear, 0.0032);
+    this.scene.background = this.skyColor;
+    this.scene.fog = new THREE.FogExp2(CITY_PALETTE.skyClear, 0.003);
 
-    const hemi = new THREE.HemisphereLight(0xe0f2fe, 0xfef3c7, 1.0);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0xfef3c7, 1.0);
+    this.scene.add(this.hemiLight);
 
-    const sun = new THREE.DirectionalLight(0xfff7ed, 1.15);
-    sun.position.set(60, 95, 50);
-    this.scene.add(sun);
+    this.sunLight = new THREE.DirectionalLight(0xfff7ed, 1.15);
+    this.sunLight.position.set(60, 95, 50);
+    this.scene.add(this.sunLight);
+  }
+
+  public setCityTheme(theme: CityThemeId) {
+    this.activeTheme = theme;
+    const t = CITY_THEMES[theme];
+    this.cDay.setHex(t.daySky);
+    this.cSunset.setHex(t.sunsetSky);
+    this.cNight.setHex(t.nightSky);
+    if (this.landMesh) (this.landMesh.material as THREE.MeshLambertMaterial).color.setHex(t.grass);
+    if (this.oceanMesh) (this.oceanMesh.material as THREE.MeshLambertMaterial).color.setHex(t.ocean);
+    this.updateDayNightLighting(0);
+  }
+
+  public cycleTimeOfDay(): TimeOfDayLabel {
+    // Jump smoothly between Day -> Sunset -> Night
+    if (this.dayCyclePhase < 0.45) this.dayCyclePhase = 0.52;
+    else if (this.dayCyclePhase < 0.72) this.dayCyclePhase = 0.78;
+    else this.dayCyclePhase = 0.1;
+    this.updateDayNightLighting(0);
+    return this.getTimeOfDay();
+  }
+
+  public getTimeOfDay(): TimeOfDayLabel {
+    if (this.dayCyclePhase < 0.46) return 'Day';
+    if (this.dayCyclePhase < 0.66) return 'Sunset';
+    if (this.dayCyclePhase < 0.9) return 'Night';
+    return 'Dawn';
+  }
+
+  private updateDayNightLighting(dt: number) {
+    // Complete smooth cycle every 240 seconds
+    this.dayCyclePhase = (this.dayCyclePhase + dt / 240) % 1;
+    const p = this.dayCyclePhase;
+
+    let sunInt = 1.15;
+    let hemiInt = 1.0;
+    let nightGlow = 0.25;
+
+    if (p < 0.45) {
+      this.skyColor.copy(this.cDay);
+    } else if (p < 0.62) {
+      const k = (p - 0.45) / 0.17;
+      this.skyColor.lerpColors(this.cDay, this.cSunset, k);
+      sunInt = 1.15 - k * 0.35;
+      hemiInt = 1.0 - k * 0.25;
+      nightGlow = 0.25 + k * 0.5;
+    } else if (p < 0.74) {
+      const k = (p - 0.62) / 0.12;
+      this.skyColor.lerpColors(this.cSunset, this.cNight, k);
+      sunInt = 0.8 - k * 0.5;
+      hemiInt = 0.75 - k * 0.35;
+      nightGlow = 0.75 + k * 0.65;
+    } else if (p < 0.88) {
+      this.skyColor.copy(this.cNight);
+      sunInt = 0.3;
+      hemiInt = 0.42;
+      nightGlow = 1.4;
+    } else {
+      const k = (p - 0.88) / 0.12;
+      this.skyColor.lerpColors(this.cNight, this.cDay, k);
+      sunInt = 0.3 + k * 0.85;
+      hemiInt = 0.42 + k * 0.58;
+      nightGlow = 1.4 - k * 1.15;
+    }
+
+    this.scene.background = this.skyColor;
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.copy(this.skyColor);
+    }
+    this.sunLight.intensity = sunInt;
+    this.hemiLight.intensity = hemiInt;
+    if (this.lampBulbMat) {
+      this.lampBulbMat.emissiveIntensity = nightGlow;
+    }
   }
 
   private buildTerrainAndOcean() {
-    const land = new THREE.Mesh(new THREE.BoxGeometry(240, 1, 245), this.mats.parkGrass);
-    land.position.set(0, -0.5, -52.5);
-    this.scene.add(land);
+    this.landMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(240, 1, 245),
+      new THREE.MeshLambertMaterial({ color: CITY_PALETTE.parkGrass })
+    );
+    this.landMesh.position.set(0, -0.5, -52.5);
+    this.scene.add(this.landMesh);
 
     const promenade = new THREE.Mesh(new THREE.BoxGeometry(164, 0.24, 40), this.mats.sidewalk);
     promenade.position.set(0, 0.02, -155);
     this.scene.add(promenade);
 
-    this.oceanMesh = new THREE.Mesh(new THREE.PlaneGeometry(360, 180), this.mats.coastalBlue);
+    this.oceanMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(360, 180),
+      new THREE.MeshLambertMaterial({ color: CITY_PALETTE.coastalBlue })
+    );
     this.oceanMesh.rotation.x = -Math.PI / 2;
     this.oceanMesh.position.set(0, -0.15, -264);
     this.scene.add(this.oceanMesh);
@@ -148,13 +245,12 @@ export class CityBuilder {
     });
 
     const stripeGeo = new THREE.BoxGeometry(0.65, 0.05, 3.2);
-    const crosswalks: [number, number][] = [
+    [
       [0, 15],
       [-5.5, -36],
       [5.5, -36],
       [0, -130],
-    ];
-    crosswalks.forEach(([cx, cz]) => {
+    ].forEach(([cx, cz]) => {
       for (let i = -2; i <= 2; i++) {
         const s = new THREE.Mesh(stripeGeo, this.mats.white);
         s.position.set(cx + i * 1.2, 0.09, cz);
@@ -208,14 +304,20 @@ export class CityBuilder {
       lampPositions.push([10.2, z]);
     }
 
+    this.lampBulbMat = new THREE.MeshLambertMaterial({
+      color: CITY_PALETTE.goldBright,
+      emissive: new THREE.Color(0xfbbf24),
+      emissiveIntensity: 0.35,
+    });
+
     const poleMesh = new THREE.InstancedMesh(
       new THREE.CylinderGeometry(0.1, 0.14, 4.4, 6),
       this.mats.darkRoof,
       lampPositions.length
     );
     const bulbMesh = new THREE.InstancedMesh(
-      new THREE.SphereGeometry(0.32, 8, 8),
-      this.mats.goldBright,
+      new THREE.SphereGeometry(0.36, 8, 8),
+      this.lampBulbMat,
       lampPositions.length
     );
 
@@ -233,7 +335,7 @@ export class CityBuilder {
   }
 
   private buildAmbientTraffic() {
-    const carColors = [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0x8b5cf6, 0xec4899];
+    const carColors = [0x3b82f6, 0xf59e0b, 0x10b981, 0x8b5cf6, 0x06b6d4, 0xf97316];
 
     const createCar = (color: number) => {
       const g = new THREE.Group();
@@ -253,7 +355,6 @@ export class CityBuilder {
       { x: -30, z: -34.2, axis: 'x', speed: 11, min: -66, max: 66 },
       { x: 30, z: -37.8, axis: 'x', speed: -10, min: -66, max: 66 },
       { x: 5.5, z: -55, axis: 'z', speed: -12, min: -124, max: -41 },
-      { x: -5.5, z: -105, axis: 'z', speed: 12, min: -124, max: -41 },
       { x: -20, z: -127.6, axis: 'x', speed: 13, min: -78, max: 78 },
     ];
 
@@ -281,15 +382,13 @@ export class CityBuilder {
     ctx.lineWidth = 10;
     ctx.strokeRect(6, 6, w - 12, h - 12);
 
-    // Title
     ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 40px system-ui, -apple-system, sans-serif';
+    ctx.font = 'bold 38px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(label.toUpperCase().slice(0, 20), w / 2, 50);
+    ctx.fillText(label.toUpperCase().slice(0, 22), w / 2, 50);
 
     if (paid > 0) {
-      // Paid vs Remaining breakdown
       ctx.fillStyle = '#4ADE80';
       ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
       ctx.fillText(`PAID ${fmtShortMoney(paid)} / ${fmtShortMoney(cost)}`, w / 2, 106);
@@ -303,7 +402,6 @@ export class CityBuilder {
       ctx.fillText(`BUY ${fmtShortMoney(cost)}`, w / 2, 122);
     }
 
-    // Progress bar at bottom of signboard
     const barX = 36;
     const barY = h - 38;
     const barW = w - 72;
@@ -330,7 +428,6 @@ export class CityBuilder {
     inner.position.y = 0.2;
     group.add(inner);
 
-    // 3D floor fill bar that grows from 0 -> 1 as cash is invested
     const fillBar = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.17, 2.2), this.mats.cashGreen);
     fillBar.position.set(0, 0.21, 0);
     fillBar.scale.set(0.001, 1, 1);
@@ -344,8 +441,7 @@ export class CityBuilder {
 
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
-    const signMat = new THREE.MeshBasicMaterial({ map: texture });
-    const sign = new THREE.Mesh(new THREE.PlaneGeometry(3.9, 1.7), signMat);
+    const sign = new THREE.Mesh(new THREE.PlaneGeometry(3.9, 1.7), new THREE.MeshBasicMaterial({ map: texture }));
     sign.position.set(0, 1.85, 0);
     sign.rotation.x = -0.35;
     group.add(sign);
@@ -383,7 +479,6 @@ export class CityBuilder {
   }
 
   private buildNextGoalBeacon() {
-    // Floating downward golden arrow pointing at the next buyable pad
     const cone = new THREE.Mesh(new THREE.ConeGeometry(0.75, 1.4, 8), this.mats.goldBright);
     cone.rotation.x = Math.PI;
     cone.position.y = 4.2;
@@ -406,10 +501,7 @@ export class CityBuilder {
   public getNextBuyableEntity(): NextGoalInfo | null {
     const locked = Array.from(this.entities.values())
       .filter((e) => !e.unlocked && e.config.cost > 0 && e.padGroup)
-      .sort((a, b) => {
-        if (a.config.zone !== b.config.zone) return a.config.zone - b.config.zone;
-        return a.config.cost - b.config.cost;
-      });
+      .sort((a, b) => (a.config.zone !== b.config.zone ? a.config.zone - b.config.zone : a.config.cost - b.config.cost));
 
     if (locked.length === 0) return null;
     const next = locked[0];
@@ -499,9 +591,7 @@ export class CityBuilder {
 
   public unlockUpToZone(maxZone: ZoneId) {
     this.entities.forEach((ent) => {
-      if (ent.config.zone <= maxZone && !ent.unlocked) {
-        this.unlockEntity(ent.id);
-      }
+      if (ent.config.zone <= maxZone && !ent.unlocked) this.unlockEntity(ent.id);
     });
     this.refreshNextGoalBeacon();
   }
@@ -553,6 +643,7 @@ export class CityBuilder {
   public update(dt: number) {
     const clampedDt = Math.min(dt, 0.05);
     this.elapsed += clampedDt;
+    this.updateDayNightLighting(clampedDt);
 
     this.entities.forEach((ent) => {
       if (ent.unlocked && ent.popProgress < 1) {
@@ -581,9 +672,7 @@ export class CityBuilder {
       this.animRefs.goldenCup.rotation.y += clampedDt * 0.9;
       this.animRefs.goldenCup.position.y = 4.4 + Math.sin(this.elapsed * 2.2) * 0.25;
     }
-    if (this.animRefs.portalRing) {
-      this.animRefs.portalRing.rotation.z += clampedDt * 1.4;
-    }
+    if (this.animRefs.portalRing) this.animRefs.portalRing.rotation.z += clampedDt * 1.4;
 
     this.animRefs.yachts.forEach((y, idx) => {
       y.position.y = 0.15 + Math.sin(this.elapsed * 2 + idx) * 0.14;
@@ -593,11 +682,8 @@ export class CityBuilder {
 
     if (this.animRefs.airplane) {
       this.animRefs.airplane.position.x += clampedDt * 9;
-      if (this.animRefs.airplane.position.x > 18) {
-        this.animRefs.airplane.position.x = -18;
-      }
-      const lift = Math.max(0, (this.animRefs.airplane.position.x - 4) * 0.35);
-      this.animRefs.airplane.position.y = 0.2 + lift;
+      if (this.animRefs.airplane.position.x > 18) this.animRefs.airplane.position.x = -18;
+      this.animRefs.airplane.position.y = 0.2 + Math.max(0, (this.animRefs.airplane.position.x - 4) * 0.35);
     }
 
     this.traffic.forEach((car) => {
@@ -629,6 +715,7 @@ export class CityBuilder {
   public dispose() {
     this.padVisuals.forEach((v) => v.texture.dispose());
     this.padVisuals.clear();
+    this.lampBulbMat?.dispose();
     this.mats.dispose();
   }
 }
